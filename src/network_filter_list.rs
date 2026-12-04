@@ -18,8 +18,10 @@ use crate::utils::{Hash, ShortHash, to_short_hash};
 /// Holds relevant information from a single matching network filter rule as a result of querying a
 /// [NetworkFilterList] for a given request.
 pub(crate) struct CheckResult {
+    pub key: u64,
     pub filter_mask: NetworkFilterMask,
     pub modifier_option: Option<String>,
+    pub source_independent: bool,
     pub debug_data: Option<FilterRuleDebugInfo>,
 }
 
@@ -210,8 +212,13 @@ impl NetworkFilterList<'_> {
                     if filter.matches(request, regex_manager)
                         && filter.tag().is_none_or(|t| active_tags.contains(t))
                         && on_match(CheckResult {
+                            key: filter.key,
                             filter_mask: filter.mask,
                             modifier_option: filter.modifier_option(),
+                            source_independent: filter.mask.contains(
+                                NetworkFilterMask::FIRST_PARTY | NetworkFilterMask::THIRD_PARTY,
+                            ) && filter.include_domains().is_none()
+                                && filter.exclusions_are_fixed(&request.fixed_source_predicates),
                             debug_data: filter.get_rule_debug_info(),
                         })
                     {

@@ -7,7 +7,7 @@
 // except according to those terms.
 
 use std::error::Error;
-use std::fmt::{self, Formatter, Write};
+use std::fmt::{self, Formatter};
 
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use std::ops::{Range, RangeFrom, RangeTo};
@@ -39,6 +39,7 @@ pub(super) struct Hostname {
     pub(super) scheme_end: usize, // Before ':'
     pub(super) host_start: usize,
     pub(super) host_end: usize,
+    pub(super) canonical_host: Option<String>,
 }
 
 impl Hostname {
@@ -397,6 +398,7 @@ impl Parser {
             scheme_end,
             host_start,
             host_end,
+            canonical_host: None,
         })
     }
 
@@ -411,13 +413,14 @@ impl Parser {
         let (_username_end, remaining) = self.parse_userinfo(input, scheme_type)?;
         // host state
         let host_start = self.serialization.len();
-        let (host_end, remaining) = self.parse_host(remaining, scheme_type)?;
+        let (host_end, remaining, canonical_host) = self.parse_host(remaining, scheme_type)?;
         self.serialization.push_str(remaining.chars.as_str());
         Ok(Hostname {
             serialization: self.serialization,
             scheme_end,
             host_start,
             host_end,
+            canonical_host,
         })
     }
 
@@ -477,11 +480,11 @@ impl Parser {
         Ok((username_end, remaining))
     }
 
-    pub fn parse_host<'i>(
+    fn parse_host<'i>(
         &mut self,
         mut input: Input<'i>,
         scheme_type: SchemeType,
-    ) -> ParseResult<(usize, Input<'i>)> {
+    ) -> ParseResult<(usize, Input<'i>, Option<String>)> {
         // Undo the Input abstraction here to avoid allocating in the common case
         // where the host part of the input does not contain any tab or newline
         let input_str = input.chars.as_str();
@@ -524,15 +527,17 @@ impl Parser {
             }
         }
 
-        if host_str.is_ascii() {
-            write!(&mut self.serialization, "{host_str}").unwrap();
+        let canonical = if !host_str.is_ascii() {
+            Some(idna::domain_to_ascii(host_str)?)
+        } else if let Some(ip) = host_str.strip_prefix('[').and_then(|h| h.strip_suffix(']'))
+            && let Ok(address) = ip.parse::<std::net::Ipv6Addr>()
+        {
+            Some(format!("[{address}]"))
         } else {
-            let encoded = idna::domain_to_ascii(host_str)?;
-            write!(&mut self.serialization, "{encoded}").unwrap();
-        }
-
-        let host_end = self.serialization.len();
-        Ok((host_end, remaining))
+            None
+        };
+        self.serialization.push_str(host_str);
+        Ok((self.serialization.len(), remaining, canonical))
     }
 }
 

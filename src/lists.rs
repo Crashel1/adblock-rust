@@ -559,7 +559,8 @@ pub fn parse_filters<'a>(
 /// network filter or something that is not supported. This check is performed
 /// before calling a more specific parser to create an instance of
 /// `NetworkFilter` or `CosmeticFilter`.
-fn detect_filter_type(filter: &str) -> FilterType {
+/// Classifies a trimmed filter line before parsing network options.
+pub fn detect_filter_type(filter: &str) -> FilterType {
     // Ignore comments
     if filter.len() == 1
         || filter.starts_with('!')

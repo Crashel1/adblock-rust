@@ -181,18 +181,42 @@ impl Resource {
 pub enum ResourceType {
     /// Interpret the data according to the MIME type represented by `type`
     Mime(MimeType),
+    /// A redirect with its delivery eligibility supplied by the resource registry.
+    Redirect {
+        mime: MimeType,
+        eligibility: RedirectEligibility,
+    },
     /// Interpret the data as a Javascript scriptlet template, with embedded template
     /// parameters in the form of `{{1}}`, `{{2}}`, etc. Note that `Mime(ApplicationJavascript)`
     /// can still be used as a templated resource, for compatibility purposes.
     Template,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RedirectEligibility {
+    BrowserOnly,
+    Unavailable,
+}
+
 impl ResourceType {
+    pub(crate) fn mime(&self) -> Option<&MimeType> {
+        match self {
+            Self::Mime(mime) | Self::Redirect { mime, .. } => Some(mime),
+            Self::Template => None,
+        }
+    }
+
     /// Can resources of this type be used as network redirects?
     pub fn supports_redirect(&self) -> bool {
         !matches!(
             self,
-            ResourceType::Template | ResourceType::Mime(MimeType::FnJavascript)
+            ResourceType::Template
+                | ResourceType::Mime(MimeType::FnJavascript)
+                | ResourceType::Redirect {
+                    eligibility: RedirectEligibility::Unavailable,
+                    ..
+                }
         )
     }
 

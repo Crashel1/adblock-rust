@@ -52,6 +52,7 @@ pub mod fb {
             args: &'args NetworkFilterArgs<'args>,
         ) -> ::flatbuffers::WIPOffset<NetworkFilter<'bldr>> {
             let mut builder = NetworkFilterBuilder::new(_fbb);
+            builder.add_mask(args.mask);
             builder.add_line_number(args.line_number);
             builder.add_source_index(args.source_index);
             if let Some(x) = args.raw_line {
@@ -84,7 +85,6 @@ pub mod fb {
             if let Some(x) = args.opt_domains {
                 builder.add_opt_domains(x);
             }
-            builder.add_mask(args.mask);
             builder.finish()
         }
 
@@ -132,13 +132,13 @@ pub mod fb {
         }
 
         #[inline]
-        pub fn mask(&self) -> u32 {
+        pub fn mask(&self) -> u64 {
             // Safety:
             // Created from valid Table for this object
             // which contains a valid value in this slot
             unsafe {
                 self._tab
-                    .get::<u32>(NetworkFilter::VT_MASK, Some(540221439))
+                    .get::<u64>(NetworkFilter::VT_MASK, Some(540221439))
                     .unwrap()
             }
         }
@@ -297,7 +297,7 @@ pub mod fb {
             pos: usize,
         ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
             v.visit_table(pos)?
-                .visit_field::<u32>("mask", Self::VT_MASK, false)?
+                .visit_field::<u64>("mask", Self::VT_MASK, false)?
                 .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u32>>>(
                     "opt_domains",
                     Self::VT_OPT_DOMAINS,
@@ -349,7 +349,7 @@ pub mod fb {
         }
     }
     pub struct NetworkFilterArgs<'a> {
-        pub mask: u32,
+        pub mask: u64,
         pub opt_domains: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u32>>>,
         pub opt_not_domains: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u32>>>,
         pub opt_to_domains: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u32>>>,
@@ -394,9 +394,9 @@ pub mod fb {
     }
     impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> NetworkFilterBuilder<'a, 'b, A> {
         #[inline]
-        pub fn add_mask(&mut self, mask: u32) {
+        pub fn add_mask(&mut self, mask: u64) {
             self.fbb_
-                .push_slot::<u32>(NetworkFilter::VT_MASK, mask, 540221439);
+                .push_slot::<u64>(NetworkFilter::VT_MASK, mask, 540221439);
         }
         #[inline]
         pub fn add_opt_domains(
@@ -532,7 +532,7 @@ pub mod fb {
     #[non_exhaustive]
     #[derive(Debug, Clone, PartialEq)]
     pub struct NetworkFilterT {
-        pub mask: u32,
+        pub mask: u64,
         pub opt_domains: Option<alloc::vec::Vec<u32>>,
         pub opt_not_domains: Option<alloc::vec::Vec<u32>>,
         pub opt_to_domains: Option<alloc::vec::Vec<u32>>,

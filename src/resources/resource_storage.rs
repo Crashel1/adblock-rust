@@ -137,7 +137,7 @@ impl InMemoryResourceStorage {
     pub fn add_resource(&mut self, resource: Resource) -> Result<(), AddResourceError> {
         let resource_content: ResourceContent;
 
-        if let ResourceType::Mime(content_type) = &resource.kind {
+        if let Some(content_type) = resource.kind.mime() {
             if !resource.dependencies.is_empty() && !content_type.supports_dependencies() {
                 return Err(AddResourceError::ContentTypeDoesNotSupportDependencies);
             }
@@ -390,6 +390,34 @@ impl ResourceStorage {
         }
     }
 
+    pub(crate) fn redirect_allowed(
+        &self,
+        resource_ident: &str,
+        request_type: &crate::request::RequestType,
+    ) -> bool {
+        use super::RedirectEligibility;
+        use crate::request::RequestType;
+
+        match self
+            .backend
+            .get_resource(resource_ident)
+            .map(|asset| asset.kind)
+        {
+            Some(ResourceType::Redirect {
+                eligibility: RedirectEligibility::BrowserOnly,
+                ..
+            }) => !matches!(
+                request_type,
+                RequestType::Fetch | RequestType::Xmlhttprequest
+            ),
+            Some(ResourceType::Redirect {
+                eligibility: RedirectEligibility::Unavailable,
+                ..
+            }) => false,
+            _ => true,
+        }
+    }
+
     /// Get a data-URL formatted resource appropriate for a `$redirect` response.
     pub fn get_redirect_resource(&self, resource_ident: &str) -> Option<String> {
         let resource = self.backend.get_resource(resource_ident);
@@ -401,7 +429,7 @@ impl ResourceStorage {
             if !resource.kind.supports_redirect() {
                 return None;
             }
-            if let ResourceType::Mime(mime) = &resource.kind {
+            if let Some(mime) = resource.kind.mime() {
                 let bytes = match &resource.content {
                     ResourceContent::Raw(content) => content,
                     ResourceContent::Text(content) => content.as_bytes(),

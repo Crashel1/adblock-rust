@@ -1,6 +1,7 @@
 //! Contains representations and standalone behaviors of individual filter rules.
 
-mod abstract_network;
+pub(crate) mod abstract_network;
+pub use abstract_network::{hostname_predicates, network_rule_options, split_network_rule_options};
 mod network_matchers;
 
 pub mod cosmetic;

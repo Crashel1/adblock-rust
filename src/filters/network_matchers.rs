@@ -13,64 +13,41 @@ use crate::request;
 use crate::utils::{self, Hash};
 use std::collections::HashMap;
 
-fn get_url_after_hostname<'a>(url: &'a str, hostname: &str) -> &'a str {
-    let start =
-        memmem::find(url.as_bytes(), hostname.as_bytes()).unwrap_or(url.len() - hostname.len());
-    &url[start + hostname.len()..]
+fn hostname_anchor_ends<'a>(
+    hostname: &'a str,
+    prefix: &'a str,
+    wildcard: bool,
+) -> impl Iterator<Item = usize> + 'a {
+    let after_dot = usize::from(!prefix.starts_with('.'));
+    std::iter::once(0)
+        .chain(
+            hostname
+                .match_indices('.')
+                .map(move |(index, _)| index + after_dot),
+        )
+        .filter_map(move |start| {
+            let rest = hostname[start..].strip_prefix(prefix)?;
+            (wildcard
+                || prefix.ends_with('.')
+                || prefix.is_empty()
+                || rest.is_empty()
+                || rest.starts_with('.'))
+            .then_some(hostname.len() - rest.len())
+        })
 }
 
-/// Handle hostname anchored filters, given 'hostname' from ||hostname and
-/// request's hostname, check if there is a match. This is tricky because
-/// filters authors rely and different assumption. We can have prefix of suffix
-/// matches of anchor.
-fn is_anchored_by_hostname(
-    filter_hostname: &str,
-    hostname: &str,
-    wildcard_filter_hostname: bool,
-) -> bool {
-    let filter_hostname_len = filter_hostname.len();
-    // Corner-case, if `filterHostname` is empty, then it's a match
-    if filter_hostname_len == 0 {
-        return true;
-    }
-    let hostname_len = hostname.len();
+pub(crate) fn is_url_token(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '%'
+}
 
-    if filter_hostname_len > hostname_len {
-        // `filterHostname` cannot be longer than actual hostname
-        false
-    } else if filter_hostname_len == hostname_len {
-        // If they have the same len(), they should be equal
-        filter_hostname == hostname
-    } else if let Some(match_index) = memmem::find(hostname.as_bytes(), filter_hostname.as_bytes())
-    {
-        if match_index == 0 {
-            // `filter_hostname` is a prefix of `hostname` and needs to match full a label.
-            //
-            // Examples (filter_hostname, hostname):
-            //   * (foo, foo.com)
-            //   * (sub.foo, sub.foo.com)
-            wildcard_filter_hostname
-                || filter_hostname.ends_with('.')
-                || hostname[filter_hostname_len..].starts_with('.')
-        } else if match_index == hostname_len - filter_hostname_len {
-            // `filter_hostname` is a suffix of `hostname`.
-            //
-            // Examples (filter_hostname, hostname):
-            //    * (foo.com, sub.foo.com)
-            //    * (com, foo.com)
-            filter_hostname.starts_with('.') || hostname[match_index - 1..].starts_with('.')
-        } else {
-            // `filter_hostname` is infix of `hostname` and needs match full labels
-            (wildcard_filter_hostname
-                || filter_hostname.ends_with('.')
-                || hostname[match_index + filter_hostname_len..].starts_with('.'))
-                && (filter_hostname.starts_with('.')
-                    || hostname[match_index - 1..].starts_with('.'))
-        }
-    } else {
-        // No match
-        false
-    }
+fn checks_token_edges(mask: NetworkFilterMask, url: &str, start: usize, width: usize) -> bool {
+    let boundary = |index: usize| {
+        url.as_bytes()
+            .get(index)
+            .is_none_or(|&byte| !is_url_token(byte.into()))
+    };
+    (!mask.contains(NetworkFilterMask::TOKEN_BOUNDARY) || start == 0 || boundary(start - 1))
+        && (!mask.contains(NetworkFilterMask::TOKEN_END_BOUNDARY) || boundary(start + width))
 }
 
 // pattern
@@ -87,7 +64,10 @@ where
     }
 
     let request_url = request.get_url(mask.match_case());
-    filters.any(|f| memmem::find(request_url.as_bytes(), f.as_bytes()).is_some())
+    filters.any(|filter| {
+        memmem::find_iter(request_url.as_bytes(), filter.as_bytes())
+            .any(|start| checks_token_edges(mask, request_url, start, filter.len()))
+    })
 }
 
 // pattern|
@@ -103,7 +83,10 @@ where
         return true;
     }
     let request_url = request.get_url(mask.match_case());
-    filters.any(|f| request_url.ends_with(f))
+    filters.any(|f| {
+        request_url.ends_with(f)
+            && checks_token_edges(mask, request_url, request_url.len() - f.len(), f.len())
+    })
 }
 
 // |pattern
@@ -150,13 +133,13 @@ fn check_pattern_regex_filter_at<'a, FiltersIter>(
 where
     FiltersIter: Iterator<Item = &'a str> + ExactSizeIterator,
 {
-    let request_url = request.get_url(mask.match_case());
+    let request_url = request.get_url(mask.match_case() || mask.is_complete_regex());
     regex_manager.matches(mask, filters, key, &request_url[start_from..])
 }
 
 fn check_pattern_regex_filter<'a, FiltersIter>(
     mask: NetworkFilterMask,
-    filters: FiltersIter,
+    mut filters: FiltersIter,
     key: u64,
     request: &request::Request,
     regex_manager: &mut RegexManager,
@@ -164,197 +147,90 @@ fn check_pattern_regex_filter<'a, FiltersIter>(
 where
     FiltersIter: Iterator<Item = &'a str> + ExactSizeIterator,
 {
+    if mask.intersects(NetworkFilterMask::TOKEN_BOUNDARY | NetworkFilterMask::TOKEN_END_BOUNDARY)
+        && let Some(filter) = filters.next()
+    {
+        // Wildcard selectors are checked after token dispatch. A separate
+        // occurrence can supply the token even if the match starts mid-token.
+        let mut tokens = filter.split(|ch| !is_url_token(ch));
+        let token = if mask.contains(NetworkFilterMask::TOKEN_BOUNDARY) {
+            tokens.next()
+        } else {
+            tokens.next_back()
+        };
+        if !token.is_some_and(|token| {
+            let prefix = &token[..token.len().min(7)];
+            request
+                .get_url(false)
+                .split(|ch| !is_url_token(ch))
+                .any(|part| {
+                    if token.len() < 7 {
+                        part == prefix
+                    } else {
+                        part.starts_with(prefix)
+                    }
+                })
+        }) {
+            return false;
+        }
+        return check_pattern_regex_filter_at(
+            mask,
+            std::iter::once(filter),
+            key,
+            request,
+            0,
+            regex_manager,
+        );
+    }
     check_pattern_regex_filter_at(mask, filters, key, request, 0, regex_manager)
 }
 
-// ||pattern*^
-fn check_pattern_hostname_anchor_regex_filter<'a, FiltersIter>(
+fn check_hostname_pattern<'a, FiltersIter>(
     mask: NetworkFilterMask,
     filters: FiltersIter,
-    hostname: Option<&'a str>,
+    prefix: &'a str,
     key: u64,
     request: &request::Request,
     regex_manager: &mut RegexManager,
 ) -> bool
 where
-    FiltersIter: Iterator<Item = &'a str> + ExactSizeIterator,
+    FiltersIter: Iterator<Item = &'a str> + ExactSizeIterator + Clone,
 {
-    let request_url = request.get_url(mask.match_case());
-    hostname
-        .as_ref()
-        .map(|hostname| {
-            if is_anchored_by_hostname(
-                hostname,
-                &request.hostname,
-                mask.contains(NetworkFilterMask::IS_HOSTNAME_REGEX),
-            ) {
-                check_pattern_regex_filter_at(
-                    mask,
-                    filters,
-                    key,
-                    request,
-                    memmem::find(request_url.as_bytes(), hostname.as_bytes()).unwrap_or_default()
-                        + hostname.len(),
-                    regex_manager,
-                )
-            } else {
-                false
+    let wildcard = mask.contains(NetworkFilterMask::IS_HOSTNAME_REGEX);
+    let left = mask.is_left_anchor();
+    let right = mask.is_right_anchor();
+    let url = request.get_url(mask.match_case());
+    let Some(hostname) = request
+        .url_lower_cased
+        .get(request.hostname_start..request.hostname_end)
+    else {
+        return false;
+    };
+    hostname_anchor_ends(hostname, prefix, wildcard).any(|end| {
+        if filters.len() == 0 {
+            if prefix.is_empty() || !right || left {
+                return true;
             }
+            return matches!(&hostname[end..], "" | ".");
+        }
+        let url_index = if prefix.is_empty() && end == 0 {
+            0
+        } else {
+            request.hostname_start + end
+        };
+        let Some(suffix) = url.get(url_index..) else {
+            return false;
+        };
+        if mask.is_regex() {
+            return regex_manager.matches(mask, filters.clone(), key, suffix);
+        }
+        filters.clone().any(|filter| match (left, right) {
+            (true, true) => suffix == filter,
+            (true, false) => suffix.starts_with(filter),
+            (false, true) => suffix.ends_with(filter),
+            (false, false) => suffix.contains(filter),
         })
-        .unwrap_or_else(|| unreachable!()) // no match if filter has no hostname - should be unreachable
-}
-
-// ||pattern|
-fn check_pattern_hostname_right_anchor_filter<'a, FiltersIter>(
-    mask: NetworkFilterMask,
-    filters: FiltersIter,
-    hostname: Option<&'a str>,
-    request: &request::Request,
-) -> bool
-where
-    FiltersIter: Iterator<Item = &'a str> + ExactSizeIterator,
-{
-    hostname
-        .as_ref()
-        .map(|hostname| {
-            if is_anchored_by_hostname(
-                hostname,
-                &request.hostname,
-                mask.contains(NetworkFilterMask::IS_HOSTNAME_REGEX),
-            ) {
-                if filters.len() == 0 {
-                    // In this specific case it means that the specified hostname should match
-                    // at the end of the hostname of the request. This allows to prevent false
-                    // positive like ||foo.bar which would match https://foo.bar.baz where
-                    // ||foo.bar^ would not.
-                    // A trailing dot in either hostname (e.g. `example.com.`) is treated as
-                    // equivalent to no trailing dot for matching purposes.
-                    let request_hostname = request
-                        .hostname
-                        .strip_suffix('.')
-                        .unwrap_or(&request.hostname);
-                    let filter_hostname = hostname.strip_suffix('.').unwrap_or(hostname);
-                    request_hostname.len() == filter_hostname.len()        // if lengths are equal, hostname equality is implied by anchoring check
-                          || request_hostname.ends_with(filter_hostname)
-                } else {
-                    check_pattern_right_anchor_filter(mask, filters, request)
-                }
-            } else {
-                false
-            }
-        })
-        .unwrap_or_else(|| unreachable!()) // no match if filter has no hostname - should be unreachable
-}
-
-// |||pattern|
-fn check_pattern_hostname_left_right_anchor_filter<'a, FiltersIter>(
-    mask: NetworkFilterMask,
-    mut filters: FiltersIter,
-    hostname: Option<&'a str>,
-    request: &request::Request,
-) -> bool
-where
-    FiltersIter: Iterator<Item = &'a str> + ExactSizeIterator,
-{
-    // Since this is not a regex, the filter pattern must follow the hostname
-    // with nothing in between. So we extract the part of the URL following
-    // after hostname and will perform the matching on it.
-
-    hostname
-        .as_ref()
-        .map(|hostname| {
-            if is_anchored_by_hostname(
-                hostname,
-                &request.hostname,
-                mask.contains(NetworkFilterMask::IS_HOSTNAME_REGEX),
-            ) {
-                let request_url = request.get_url(mask.match_case());
-                if filters.len() == 0 {
-                    return true;
-                }
-                let url_after_hostname = get_url_after_hostname(request_url, hostname);
-                filters.any(|f| {
-                    // Since it must follow immediatly after the hostname and be a suffix of
-                    // the URL, we conclude that filter must be equal to the part of the
-                    // url following the hostname.
-                    url_after_hostname == f
-                })
-            } else {
-                false
-            }
-        })
-        .unwrap_or_else(|| unreachable!()) // no match if filter has no hostname - should be unreachable
-}
-
-// ||pattern + left-anchor => This means that a plain pattern needs to appear
-// exactly after the hostname, with nothing in between.
-fn check_pattern_hostname_left_anchor_filter<'a, FiltersIter>(
-    mask: NetworkFilterMask,
-    mut filters: FiltersIter,
-    hostname: Option<&'a str>,
-    request: &request::Request,
-) -> bool
-where
-    FiltersIter: Iterator<Item = &'a str> + ExactSizeIterator,
-{
-    hostname
-        .as_ref()
-        .map(|hostname| {
-            if is_anchored_by_hostname(
-                hostname,
-                &request.hostname,
-                mask.contains(NetworkFilterMask::IS_HOSTNAME_REGEX),
-            ) {
-                if filters.len() == 0 {
-                    return true;
-                }
-                let request_url = request.get_url(mask.match_case());
-                let url_after_hostname = get_url_after_hostname(request_url, hostname);
-                filters.any(|f| {
-                    // Since this is not a regex, the filter pattern must follow the hostname
-                    // with nothing in between. So we extract the part of the URL following
-                    // after hostname and will perform the matching on it.
-                    url_after_hostname.starts_with(f)
-                })
-            } else {
-                false
-            }
-        })
-        .unwrap_or_else(|| unreachable!()) // no match if filter has no hostname - should be unreachable
-}
-
-// ||pattern
-fn check_pattern_hostname_anchor_filter<'a, FiltersIter>(
-    mask: NetworkFilterMask,
-    mut filters: FiltersIter,
-    hostname: Option<&'a str>,
-    request: &request::Request,
-) -> bool
-where
-    FiltersIter: Iterator<Item = &'a str> + ExactSizeIterator,
-{
-    hostname
-        .as_ref()
-        .map(|hostname| {
-            if is_anchored_by_hostname(
-                hostname,
-                &request.hostname,
-                mask.contains(NetworkFilterMask::IS_HOSTNAME_REGEX),
-            ) {
-                if filters.len() == 0 {
-                    return true;
-                }
-                let request_url = request.get_url(mask.match_case());
-                let url_after_hostname = get_url_after_hostname(request_url, hostname);
-                filters.any(|f| {
-                    // Filter hostname does not necessarily have to be a full, proper hostname, part of it can be lumped together with the URL
-                    url_after_hostname.contains(f)
-                })
-            } else {
-                false
-            }
-        })
-        .unwrap_or_else(|| unreachable!()) // no match if filter has no hostname - should be unreachable
+    })
 }
 
 /// Efficiently checks if a certain network filter matches against a network
@@ -368,27 +244,17 @@ pub fn check_pattern<'a, FiltersIter>(
     regex_manager: &mut RegexManager,
 ) -> bool
 where
-    FiltersIter: Iterator<Item = &'a str> + ExactSizeIterator,
+    FiltersIter: Iterator<Item = &'a str> + ExactSizeIterator + Clone,
 {
     if mask.is_hostname_anchor() {
-        if mask.is_regex() {
-            check_pattern_hostname_anchor_regex_filter(
-                mask,
-                filters,
-                hostname,
-                key,
-                request,
-                regex_manager,
-            )
-        } else if mask.is_right_anchor() && mask.is_left_anchor() {
-            check_pattern_hostname_left_right_anchor_filter(mask, filters, hostname, request)
-        } else if mask.is_right_anchor() {
-            check_pattern_hostname_right_anchor_filter(mask, filters, hostname, request)
-        } else if mask.is_left_anchor() {
-            check_pattern_hostname_left_anchor_filter(mask, filters, hostname, request)
-        } else {
-            check_pattern_hostname_anchor_filter(mask, filters, hostname, request)
-        }
+        check_hostname_pattern(
+            mask,
+            filters,
+            hostname.expect("hostname-anchored filter"),
+            key,
+            request,
+            regex_manager,
+        )
     } else if mask.is_regex() || mask.is_complete_regex() {
         check_pattern_regex_filter(mask, filters, key, request, regex_manager)
     } else if mask.is_left_anchor() && mask.is_right_anchor() {

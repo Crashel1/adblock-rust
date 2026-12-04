@@ -48,6 +48,7 @@ impl<'a> FlatPatterns<'a> {
 }
 
 /// Iterator over [FlatPatterns].
+#[derive(Clone)]
 pub(crate) struct FlatPatternsIterator<'a> {
     patterns: &'a FlatPatterns<'a>,
     index: usize,
@@ -94,7 +95,7 @@ impl ExactSizeIterator for FlatPatternsIterator<'_> {
 
 /// Internal implementation of [NetworkFilter] that is compatible with flatbuffers.
 pub(crate) struct FlatNetworkFilter<'a> {
-    key: u64,
+    pub(crate) key: u64,
     filter_data_context: &'a FilterDataContext,
     fb_filter: &'a fb::NetworkFilter<'a>,
 
@@ -141,6 +142,17 @@ impl<'a> FlatNetworkFilter<'a> {
         self.fb_filter
             .opt_not_domains()
             .map(|data| fb_vector_to_slice(data))
+    }
+
+    #[inline(always)]
+    pub fn exclusions_are_fixed(&self, fixed: &[crate::utils::Hash]) -> bool {
+        self.exclude_domains().is_none_or(|domains| {
+            domains.iter().all(|domain| {
+                fixed.iter().any(|key| {
+                    self.filter_data_context.unique_domains_hashes_map.get(key) == Some(domain)
+                })
+            })
+        })
     }
 
     #[inline(always)]

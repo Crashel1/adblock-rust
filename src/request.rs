@@ -18,22 +18,30 @@ pub enum RequestMethod {
     Other,
 }
 
+impl RequestMethod {
+    pub const FILTER_METHODS: [(Self, &'static str); 8] = [
+        (Self::Connect, "CONNECT"),
+        (Self::Delete, "DELETE"),
+        (Self::Get, "GET"),
+        (Self::Head, "HEAD"),
+        (Self::Options, "OPTIONS"),
+        (Self::Patch, "PATCH"),
+        (Self::Post, "POST"),
+        (Self::Put, "PUT"),
+    ];
+}
+
 impl std::str::FromStr for RequestMethod {
     type Err = ();
 
     fn from_str(raw_method: &str) -> Result<Self, Self::Err> {
-        match raw_method.to_ascii_lowercase().as_str() {
-            "" => Err(()),
-            "connect" => Ok(RequestMethod::Connect),
-            "delete" => Ok(RequestMethod::Delete),
-            "get" => Ok(RequestMethod::Get),
-            "head" => Ok(RequestMethod::Head),
-            "options" => Ok(RequestMethod::Options),
-            "patch" => Ok(RequestMethod::Patch),
-            "post" => Ok(RequestMethod::Post),
-            "put" => Ok(RequestMethod::Put),
-            _ => Ok(RequestMethod::Other),
+        if raw_method.is_empty() {
+            return Err(());
         }
+        Ok(Self::FILTER_METHODS
+            .into_iter()
+            .find_map(|(method, name)| raw_method.eq_ignore_ascii_case(name).then_some(method))
+            .unwrap_or(Self::Other))
     }
 }
 
@@ -103,10 +111,14 @@ pub struct Request {
     pub hostname: String,
     pub hostname_hashes: Option<Vec<utils::Hash>>,
     pub source_hostname_hashes: Option<Vec<utils::Hash>>,
+    /// Synthetic source predicates whose values are fixed by external request evidence.
+    pub fixed_source_predicates: Vec<utils::Hash>,
 
     pub(crate) url_lower_cased: String,
     pub(crate) request_tokens: Vec<utils::Hash>,
     pub(crate) original_url: String,
+    pub(crate) hostname_start: usize,
+    pub(crate) hostname_end: usize,
 }
 
 impl Request {
@@ -132,7 +144,10 @@ impl Request {
         url: &str,
         schema: &str,
         hostname: &str,
+        domain: &str,
+        (hostname_start, hostname_end): (usize, usize),
         source_hostname: &str,
+        source_domain: &str,
         third_party: bool,
         original_url: String,
         method: Option<RequestMethod>,
@@ -161,8 +176,8 @@ impl Request {
             }
         }
 
-        let hostname_hashes = hostname_hashes_from_labels(hostname);
-        let source_hostname_hashes = hostname_hashes_from_labels(source_hostname);
+        let hostname_hashes = hostname_hashes_from_labels(hostname, domain);
+        let source_hostname_hashes = hostname_hashes_from_labels(source_hostname, source_domain);
 
         let url_lower_cased = url.to_ascii_lowercase();
 
@@ -172,9 +187,12 @@ impl Request {
             url: url.to_owned(),
             url_lower_cased: url_lower_cased.to_owned(),
             hostname: hostname.to_owned(),
+            hostname_start,
+            hostname_end,
             request_tokens: calculate_tokens(&url_lower_cased),
             hostname_hashes,
             source_hostname_hashes,
+            fixed_source_predicates: Vec::new(),
             is_third_party: third_party,
             is_http,
             is_https,
@@ -194,12 +212,13 @@ impl Request {
         let parsed_method = method.parse::<RequestMethod>().ok();
 
         let parsed_source = url_parser::parse_url(source_url);
-        let (source_domain, third_party) = match &parsed_source {
+        let (source_hostname, source_domain, third_party) = match &parsed_source {
             Some(parsed_source) => (
                 parsed_source.hostname(),
+                parsed_source.domain(),
                 parsed_source.domain() != parsed_url.domain(),
             ),
-            None => ("", true),
+            None => ("", "", true),
         };
 
         Ok(Request::from_detailed_parameters(
@@ -207,6 +226,9 @@ impl Request {
             &parsed_url.url,
             parsed_url.schema(),
             parsed_url.hostname(),
+            parsed_url.domain(),
+            parsed_url.hostname_pos,
+            source_hostname,
             source_domain,
             third_party,
             url.to_string(),
@@ -215,8 +237,8 @@ impl Request {
     }
 
     /// If you're building a [`Request`] in a context that already has access to parsed
-    /// representations of the input URLs, you can use this constructor to avoid extra lookups from
-    /// the public suffix list. Take care to pass data correctly.
+    /// representations of the input URLs, this constructor avoids parsing them again.
+    /// Take care to pass the correct hostnames and party classification.
     pub fn preparsed(
         url: &str,
         hostname: &str,
@@ -227,13 +249,22 @@ impl Request {
     ) -> Request {
         let splitter = memchr::memchr(b':', url.as_bytes()).unwrap_or(0);
         let schema: &str = &url[..splitter];
+        let hostname_start = url[splitter..].strip_prefix("://").map_or(0, |rest| {
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            splitter + 3 + authority.rfind('@').map_or(0, |index| index + 1)
+        });
+        let (start, end) = url_parser::get_host_domain(hostname);
+        let (source_start, source_end) = url_parser::get_host_domain(source_hostname);
 
         Request::from_detailed_parameters(
             request_type,
             url,
             schema,
             hostname,
+            &hostname[start..end],
+            (hostname_start, hostname_start + hostname.len()),
             source_hostname,
+            &source_hostname[source_start..source_end],
             third_party,
             url.to_string(),
             method.parse::<RequestMethod>().ok(),
@@ -241,7 +272,8 @@ impl Request {
     }
 }
 
-fn hostname_hashes_from_labels(hostname: &str) -> Option<Vec<utils::Hash>> {
+fn hostname_hashes_from_labels(hostname: &str, domain: &str) -> Option<Vec<utils::Hash>> {
+    let hostname = hostname.trim_end_matches('.');
     if hostname.is_empty() {
         return None;
     }
@@ -250,6 +282,14 @@ fn hostname_hashes_from_labels(hostname: &str) -> Option<Vec<utils::Hash>> {
     for (i, c) in hostname.char_indices() {
         if c == '.' && i + 1 < hostname.len() {
             hashes.push(utils::fast_hash(&hostname[i + 1..]));
+        }
+    }
+    if let Some(labels) = url_parser::entity_prefix(hostname, domain) {
+        let mut entity = format!("{labels}.*");
+        entity.make_ascii_lowercase();
+        hashes.push(utils::fast_hash(&entity));
+        for (index, _) in labels.match_indices('.') {
+            hashes.push(utils::fast_hash(&entity[index + 1..]));
         }
     }
     Some(hashes)

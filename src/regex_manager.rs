@@ -3,12 +3,12 @@
 //! responsible for managing the storage of regexes used by filters.
 
 use crate::filters::network::{NetworkFilterMask, NetworkFilterMaskHelper};
+use crate::utils::Hash;
 
 use regex::{
-    Regex, bytes::Regex as BytesRegex, bytes::RegexBuilder as BytesRegexBuilder,
+    bytes::Regex as BytesRegex, bytes::RegexBuilder as BytesRegexBuilder,
     bytes::RegexSet as BytesRegexSet, bytes::RegexSetBuilder as BytesRegexSetBuilder,
 };
-use std::sync::LazyLock;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -46,6 +46,8 @@ pub struct RegexDebugInfo {
     pub regex_data: Vec<RegexDebugEntry>,
     /// Total count of compiled regexes.
     pub compiled_regex_count: usize,
+    /// Extended regex matches that reached a runtime limit.
+    pub extended_runtime_errors: usize,
 }
 
 /// Describes metrics about a single regex from the [`RegexManager`].
@@ -69,12 +71,14 @@ pub struct RegexDebugEntry {
 pub enum CompiledRegex {
     Compiled(BytesRegex),
     CompiledSet(BytesRegexSet),
+    Extended(fancy_regex::Regex),
+    Alternatives(Vec<CompiledRegex>),
     MatchAll,
     RegexParsingError(regex::Error),
 }
 
 impl CompiledRegex {
-    pub fn is_match(&self, pattern: &str) -> bool {
+    fn is_match(&self, pattern: &str, extended_runtime_errors: &mut usize) -> bool {
         match &self {
             CompiledRegex::MatchAll => true, // simple case for matching everything, e.g. for empty filter
             CompiledRegex::RegexParsingError(_e) => false, // no match if regex didn't even compile
@@ -84,6 +88,16 @@ impl CompiledRegex {
                 // println!("Matching {} against RegexSet: {:?}", pattern, matches);
                 r.is_match(pattern.as_bytes())
             }
+            CompiledRegex::Extended(r) => match r.is_match(pattern) {
+                Ok(matched) => matched,
+                Err(_) => {
+                    *extended_runtime_errors = extended_runtime_errors.saturating_add(1);
+                    false
+                }
+            },
+            CompiledRegex::Alternatives(regexes) => regexes
+                .iter()
+                .any(|regex| regex.is_match(pattern, extended_runtime_errors)),
         }
     }
 }
@@ -95,6 +109,16 @@ impl fmt::Display for CompiledRegex {
             CompiledRegex::RegexParsingError(_e) => write!(f, "ERROR"), // no match if regex didn't even compile
             CompiledRegex::Compiled(r) => write!(f, "{}", r.as_str()),
             CompiledRegex::CompiledSet(r) => write!(f, "{}", r.patterns().join(" | ")),
+            CompiledRegex::Extended(r) => write!(f, "{}", r.as_str()),
+            CompiledRegex::Alternatives(regexes) => {
+                for (index, regex) in regexes.iter().enumerate() {
+                    if index != 0 {
+                        write!(f, " | ")?;
+                    }
+                    regex.fmt(f)?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -131,6 +155,7 @@ type RandomState = std::hash::BuildHasherDefault<seahash::SeaHasher>;
 pub struct RegexManager {
     map: HashMap<u64, RegexEntry, RandomState>,
     compiled_regex_count: usize,
+    extended_runtime_errors: usize,
     now: Instant,
     #[cfg_attr(target_arch = "wasm32", allow(unused))]
     last_cleanup: Instant,
@@ -142,6 +167,7 @@ impl Default for RegexManager {
         Self {
             map: Default::default(),
             compiled_regex_count: 0,
+            extended_runtime_errors: 0,
             now: Instant::now(),
             last_cleanup: Instant::now(),
             discard_policy: Default::default(),
@@ -158,32 +184,52 @@ where
         mask.is_right_anchor(),
         mask.is_left_anchor(),
         mask.is_complete_regex(),
+        mask.is_complete_regex() && !mask.match_case(),
+        false,
     )
+}
+
+fn normalize_ecmascript_identity_escapes(pattern: &str) -> Option<String> {
+    let mut normalized = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    let mut class_depth = 0usize;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '[' => class_depth += 1,
+            ']' if class_depth > 0 => class_depth -= 1,
+            '\\' => {
+                if let Some(escaped) = chars.next() {
+                    // The same escape letters are preserved inside and outside classes.
+                    if !escaped.is_ascii_alphabetic()
+                        || "dDwWsSbBnrtfvxucpPkAzZGQE".contains(escaped)
+                    {
+                        normalized.push(ch);
+                    }
+                    normalized.push(escaped);
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        normalized.push(ch);
+    }
+    (normalized != pattern).then_some(normalized)
 }
 
 /// Compiles a filter pattern to a regex. This is only performed *lazily* for
 /// filters containing at least a * or ^ symbol. Because Regexes are expansive,
 /// we try to convert some patterns to plain filters.
-#[allow(clippy::trivial_regex)]
 pub(crate) fn compile_regex<'a, I>(
     filters: I,
     is_right_anchor: bool,
     is_left_anchor: bool,
     is_complete_regex: bool,
+    case_insensitive: bool,
+    unicode: bool,
 ) -> CompiledRegex
 where
     I: Iterator<Item = &'a str> + ExactSizeIterator,
 {
-    // Escape special regex characters: |.$+?{}()[]\
-    static SPECIAL_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"([\|\.\$\+\?\{\}\(\)\[\]])").unwrap());
-    // * can match anything
-    static WILDCARD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\*").unwrap());
-    // ^ can match any separator or the end of the pattern
-    static ANCHOR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\^(.)").unwrap());
-    // ^ can match any separator or the end of the pattern
-    static ANCHOR_RE_EOL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\^$").unwrap());
-
     let mut escaped_patterns = Vec::with_capacity(filters.len());
     for filter_str in filters {
         // If any filter is empty, the entire set matches anything
@@ -198,45 +244,243 @@ where
 
             escaped_patterns.push(unescaped);
         } else {
-            let repl = SPECIAL_RE.replace_all(filter_str, "\\$1");
-            let repl = WILDCARD_RE.replace_all(&repl, ".*");
-            // in adblock rules, '^' is a separator.
-            // The separator character is anything but a letter, a digit, or one of the following: _ - . %
-            let repl = ANCHOR_RE.replace_all(&repl, "(?:[^\\w\\d\\._%-])$1");
-            let repl = ANCHOR_RE_EOL.replace_all(&repl, "(?:[^\\w\\d\\._%-]|$)");
-
-            // Should match start or end of url
-            let left_anchor = if is_left_anchor { "^" } else { "" };
-            let right_anchor = if is_right_anchor { "$" } else { "" };
-            let filter = format!("{left_anchor}{repl}{right_anchor}");
-
-            escaped_patterns.push(filter);
+            let mut pattern = String::with_capacity(filter_str.len() + 2);
+            if is_left_anchor {
+                pattern.push('^');
+            }
+            for (index, ch) in filter_str.char_indices() {
+                match ch {
+                    '*' => pattern.push_str(".*"),
+                    '^' if index + 1 == filter_str.len() => {
+                        pattern.push_str(r"(?:[^\w\d\._%-]|$)");
+                    }
+                    '^' => pattern.push_str(r"[^\w\d\._%-]"),
+                    literal => {
+                        if matches!(
+                            literal,
+                            '\\' | '|' | '.' | '$' | '+' | '?' | '{' | '}' | '(' | ')' | '[' | ']'
+                        ) {
+                            pattern.push('\\');
+                        }
+                        pattern.push(literal);
+                    }
+                }
+            }
+            if is_right_anchor {
+                pattern.push('$');
+            }
+            escaped_patterns.push(pattern);
         }
     }
 
-    if escaped_patterns.is_empty() {
-        CompiledRegex::MatchAll
-    } else if escaped_patterns.len() == 1 {
-        let pattern = &escaped_patterns[0];
-        match BytesRegexBuilder::new(pattern).unicode(false).build() {
-            Ok(compiled) => CompiledRegex::Compiled(compiled),
-            Err(e) => {
-                // println!("Regex parsing failed ({:?})", e);
-                CompiledRegex::RegexParsingError(e)
-            }
-        }
-    } else {
-        match BytesRegexSetBuilder::new(escaped_patterns)
-            .unicode(false)
+    let compile_one = |pattern: &str| {
+        BytesRegexBuilder::new(pattern)
+            .unicode(unicode)
+            .case_insensitive(case_insensitive)
             .build()
-        {
-            Ok(compiled) => CompiledRegex::CompiledSet(compiled),
-            Err(e) => CompiledRegex::RegexParsingError(e),
+    };
+    let compile_extended = |pattern: &str| {
+        fancy_regex::RegexBuilder::new(pattern)
+            .unicode_mode(unicode)
+            .bytes_mode(if unicode {
+                fancy_regex::BytesMode::Unicode
+            } else {
+                fancy_regex::BytesMode::Ascii
+            })
+            .case_insensitive(case_insensitive)
+            .backtrack_limit(100_000)
+            .delegate_size_limit(16 << 20)
+            .max_prog_size(1_000_000)
+            .build()
+            .map(CompiledRegex::Extended)
+    };
+    let compile_fallback = |pattern: &str| {
+        if !is_complete_regex {
+            return None;
+        }
+        match compile_extended(pattern) {
+            Ok(regex) => Some(regex),
+            Err(fancy_regex::Error::ParseError(..)) if !unicode => {
+                let normalized = normalize_ecmascript_identity_escapes(pattern)?;
+                match compile_one(&normalized) {
+                    Ok(regex) => Some(CompiledRegex::Compiled(regex)),
+                    Err(regex::Error::Syntax(_)) => compile_extended(&normalized).ok(),
+                    Err(_) => None,
+                }
+            }
+            Err(_) => None,
+        }
+    };
+    match escaped_patterns.as_slice() {
+        [] => CompiledRegex::MatchAll,
+        [pattern] => match compile_one(pattern) {
+            Ok(regex) => CompiledRegex::Compiled(regex),
+            Err(error @ regex::Error::Syntax(_)) => {
+                compile_fallback(pattern).unwrap_or(CompiledRegex::RegexParsingError(error))
+            }
+            Err(error) => CompiledRegex::RegexParsingError(error),
+        },
+        patterns => {
+            let original_error = match BytesRegexSetBuilder::new(patterns)
+                .unicode(unicode)
+                .case_insensitive(case_insensitive)
+                .build()
+            {
+                Ok(regexes) => return CompiledRegex::CompiledSet(regexes),
+                Err(error) => error,
+            };
+
+            // Keep the fast set when one unsupported expression poisons its group.
+            let mut linear = Vec::new();
+            let mut fallbacks = Vec::new();
+            for pattern in patterns {
+                match compile_one(pattern) {
+                    Ok(regex) => linear.push(regex),
+                    Err(regex::Error::Syntax(_)) => fallbacks.extend(compile_fallback(pattern)),
+                    Err(_) => {}
+                }
+            }
+            let mut alternatives = Vec::new();
+            if linear.len() > 1
+                && let Ok(set) = BytesRegexSetBuilder::new(linear.iter().map(BytesRegex::as_str))
+                    .unicode(unicode)
+                    .case_insensitive(case_insensitive)
+                    .build()
+            {
+                alternatives.push(CompiledRegex::CompiledSet(set));
+            } else {
+                alternatives.extend(linear.into_iter().map(CompiledRegex::Compiled));
+            }
+            alternatives.extend(fallbacks);
+            if alternatives.is_empty() {
+                CompiledRegex::RegexParsingError(original_error)
+            } else {
+                CompiledRegex::Alternatives(alternatives)
+            }
         }
     }
 }
 
+/// Compiled hostname predicates shared by a single loaded policy.
+#[derive(Default)]
+pub struct HostnameRegexes {
+    linear: Option<(BytesRegexSet, Vec<Hash>)>,
+    other: Vec<(Hash, CompiledRegex)>,
+}
+
+impl HostnameRegexes {
+    pub fn new<'a>(
+        expressions: impl Iterator<Item = (Hash, &'a str)>,
+    ) -> Result<Self, regex::Error> {
+        let mut linear = Vec::new();
+        let mut other = Vec::new();
+        for (key, expression) in expressions {
+            if expression.len() < 2 || !expression.starts_with('/') || !expression.ends_with('/') {
+                return Err(regex::Error::Syntax(
+                    "expected a slash-delimited hostname regex".into(),
+                ));
+            }
+            match compile_regex(
+                std::iter::once(expression),
+                false,
+                false,
+                true,
+                false,
+                false,
+            ) {
+                CompiledRegex::Compiled(rule) => linear.push((key, rule)),
+                CompiledRegex::RegexParsingError(error) => return Err(error),
+                rule => other.push((key, rule)),
+            }
+        }
+        if linear.is_empty() {
+            return Ok(Self {
+                linear: None,
+                other,
+            });
+        }
+        let patterns = linear.iter().map(|(_, rule)| rule.as_str());
+        match BytesRegexSetBuilder::new(patterns).unicode(false).build() {
+            Ok(set) => Ok(Self {
+                linear: Some((set, linear.into_iter().map(|(key, _)| key).collect())),
+                other,
+            }),
+            Err(_) => {
+                other.extend(
+                    linear
+                        .into_iter()
+                        .map(|(key, rule)| (key, CompiledRegex::Compiled(rule))),
+                );
+                Ok(Self {
+                    linear: None,
+                    other,
+                })
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.linear.is_none() && self.other.is_empty()
+    }
+
+    /// Returns no result when a bounded extended match cannot be decided.
+    pub fn matching_keys(&self, hostname: &str) -> Option<Vec<Hash>> {
+        let mut matches = Vec::new();
+        if let Some((linear, keys)) = &self.linear {
+            matches.extend(
+                linear
+                    .matches(hostname.as_bytes())
+                    .into_iter()
+                    .map(|i| keys[i]),
+            );
+        }
+        let mut errors = 0;
+        for (key, rule) in &self.other {
+            if rule.is_match(hostname, &mut errors) {
+                matches.push(*key);
+            }
+        }
+        (errors == 0).then_some(matches)
+    }
+}
+
+fn normalize_parameter_regex(regex: &str) -> (String, bool) {
+    let mut result = String::with_capacity(regex.len());
+    let mut chars = regex.chars();
+    let mut in_class = false;
+    let mut unicode = false;
+    while let Some(character) = chars.next() {
+        match character {
+            '\\' => match chars.next() {
+                Some(',') => result.push(','),
+                Some(escaped) => {
+                    result.push('\\');
+                    result.push(escaped);
+                }
+                None => result.push('\\'),
+            },
+            '.' if !in_class => {
+                result.push_str(r"[^\r\n\u{2028}\u{2029}]");
+                unicode = true;
+            }
+            _ => {
+                in_class = match character {
+                    '[' => true,
+                    ']' => false,
+                    _ => in_class,
+                };
+                result.push(character);
+            }
+        }
+    }
+    (result, unicode)
+}
+
 impl RegexManager {
+    pub(crate) fn extended_runtime_errors(&self) -> usize {
+        self.extended_runtime_errors
+    }
+
     /// Check whether or not a regex network filter matches a certain URL pattern, using the
     /// [`RegexManager`]'s managed regex storage.
     pub fn matches<'a, FiltersIter>(
@@ -252,33 +496,55 @@ impl RegexManager {
         if !mask.is_regex() && !mask.is_complete_regex() {
             return true;
         }
-        use std::collections::hash_map::Entry;
-        match self.map.entry(key) {
-            Entry::Occupied(mut e) => {
-                let v = e.get_mut();
-                v.usage_count += 1;
-                v.last_used = self.now;
-                if v.regex.is_none() {
-                    // A discarded entry, recreate it:
-                    v.regex = Some(make_regexp(mask, filters));
-                    self.compiled_regex_count += 1;
-                }
-                v.regex.as_ref().unwrap().is_match(pattern)
-            }
-            Entry::Vacant(e) => {
-                self.compiled_regex_count += 1;
-                let new_entry = RegexEntry {
-                    regex: Some(make_regexp(mask, filters)),
-                    last_used: self.now,
-                    usage_count: 1,
-                };
-                e.insert(new_entry)
-                    .regex
-                    .as_ref()
-                    .unwrap()
-                    .is_match(pattern)
-            }
+        let (regex, errors) = self.match_cached(key, || make_regexp(mask, filters));
+        regex.is_match(pattern, errors)
+    }
+
+    pub(crate) fn matches_parameter(
+        &mut self,
+        flatbuffer_offset: u64,
+        regex: &str,
+        insensitive: bool,
+        pair: &str,
+    ) -> Option<bool> {
+        // FlatBuffers use 32-bit offsets. Separate the parameter expression from the URL selector.
+        let key = flatbuffer_offset | (1 << 63);
+        let (regex, errors) = self.match_cached(key, || {
+            let (expression, unicode) = normalize_parameter_regex(regex);
+            compile_regex(
+                std::iter::once(expression.as_str()),
+                false,
+                false,
+                true,
+                insensitive,
+                unicode,
+            )
+        });
+        if matches!(regex, CompiledRegex::RegexParsingError(_)) {
+            return None;
         }
+        let before = *errors;
+        let matched = regex.is_match(pair, errors);
+        (before == *errors).then_some(matched)
+    }
+
+    fn match_cached(
+        &mut self,
+        key: u64,
+        compile: impl FnOnce() -> CompiledRegex,
+    ) -> (&CompiledRegex, &mut usize) {
+        let entry = self.map.entry(key).or_insert_with(|| RegexEntry {
+            regex: None,
+            last_used: self.now,
+            usage_count: 0,
+        });
+        entry.usage_count += 1;
+        entry.last_used = self.now;
+        let regex = entry.regex.get_or_insert_with(|| {
+            self.compiled_regex_count += 1;
+            compile()
+        });
+        (regex, &mut self.extended_runtime_errors)
     }
 
     /// The [`RegexManager`] is just a struct and doesn't manage any worker threads, so this method
@@ -347,6 +613,7 @@ impl RegexManager {
         RegexDebugInfo {
             regex_data: self.get_debug_regex_data(),
             compiled_regex_count: self.get_compiled_regex_count(),
+            extended_runtime_errors: self.extended_runtime_errors,
         }
     }
 }
@@ -354,3 +621,32 @@ impl RegexManager {
 #[cfg(test)]
 #[path = "../tests/unit/regex_manager.rs"]
 mod unit_tests;
+
+#[cfg(test)]
+#[test]
+fn complete_regex_supports_ecmascript_identity_escapes() {
+    let stock = compile_regex(
+        std::iter::once(r"/^.*://w{3}\.(tu|d\ig\i)\.n\o/(\d|[a-zA-Z_-]){130,}$/"),
+        false,
+        false,
+        true,
+        true,
+        false,
+    );
+    let suffix = "a1_-".repeat(33);
+    for (host, matched) in [("digi.no", true), ("tu.no", true), ("digiXno", false)] {
+        let url = format!("https://www.{host}/{suffix}");
+        assert_eq!(stock.is_match(&url, &mut 0), matched, "{url}");
+    }
+
+    let class = compile_regex(
+        std::iter::once(r"/^([\i\o]+)\.\w+\d\\$/"),
+        false,
+        false,
+        true,
+        false,
+        false,
+    );
+    assert!(class.is_match(r"io.word1\", &mut 0));
+    assert!(!class.is_match(r"ix.word1\", &mut 0));
+}

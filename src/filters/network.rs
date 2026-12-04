@@ -13,16 +13,12 @@ use thiserror::Error;
 use std::fmt;
 
 use crate::filters::abstract_network::{
-    AbstractNetworkFilter, HttpMethod, NetworkFilterLeftAnchor, NetworkFilterOption,
-    NetworkFilterRightAnchor,
+    AbstractNetworkFilter, NetworkFilterLeftAnchor, NetworkFilterOption, NetworkFilterRightAnchor,
 };
 use crate::lists::ParseOptions;
 use crate::regex_manager::RegexManager;
 use crate::request;
 use crate::utils::{self, Hash, TokensBuffer};
-
-/// For now, only support `$removeparam` with simple alphanumeric/dash/underscore patterns.
-static VALID_PARAM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9_\-]+$").unwrap());
 
 bitflags::bitflags! {
   /// Features that are properties used to classify the filter, but not stored
@@ -101,10 +97,12 @@ pub enum NetworkFilterError {
     NoSupportedDomains,
 }
 
+const METHOD_EXCLUSION_SHIFT: u32 = 16;
+
 bitflags::bitflags! {
     #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
     #[serde(transparent)]
-    pub struct NetworkFilterMask: u32 {
+    pub struct NetworkFilterMask: u64 {
         const FROM_IMAGE = 1; // 1 << 0;
         const FROM_MEDIA = 1 << 1;
         const FROM_OBJECT = 1 << 2;
@@ -136,6 +134,9 @@ bitflags::bitflags! {
         const IS_EXCEPTION = 1 << 22;
         const IS_COMPLETE_REGEX = 1 << 24;
         const IS_HOSTNAME_REGEX = 1 << 28;
+        const TOKEN_BOUNDARY = 1 << 23;
+        const TOKEN_END_BOUNDARY = 1 << 37;
+        const EXCLUDED_DOCUMENT = 1 << 38;
 
         // "Other" network request types
         const UNMATCHED = 1 << 25;
@@ -143,10 +144,21 @@ bitflags::bitflags! {
         const FROM_GET = 1 << 26;
         const FROM_HEAD = 1 << 27;
         const FROM_POST = 1 << 30;
+        const FROM_CONNECT = 1 << 32;
+        const FROM_DELETE = 1 << 33;
+        const FROM_OPTIONS = 1 << 34;
+        const FROM_PATCH = 1 << 35;
+        const FROM_PUT = 1 << 36;
 
         const FROM_ANY_METHODS = Self::FROM_GET.bits() |
             Self::FROM_HEAD.bits() |
-            Self::FROM_POST.bits();
+            Self::FROM_POST.bits() |
+            Self::FROM_CONNECT.bits() |
+            Self::FROM_DELETE.bits() |
+            Self::FROM_OPTIONS.bits() |
+            Self::FROM_PATCH.bits() |
+            Self::FROM_PUT.bits();
+        const EXCLUDED_METHODS = Self::FROM_ANY_METHODS.bits() << METHOD_EXCLUSION_SHIFT;
 
         // Includes all request types that are implied by any negated types.
         const FROM_NETWORK_TYPES = Self::FROM_FONT.bits() |
@@ -179,9 +191,13 @@ bitflags::bitflags! {
 }
 
 impl NetworkFilterMask {
+    pub fn has_method_constraint(self) -> bool {
+        self.intersects(Self::FROM_ANY_METHODS | Self::EXCLUDED_METHODS)
+    }
+
     #[inline]
-    pub(crate) fn check_method_allowed(self, method: Option<&request::RequestMethod>) -> bool {
-        if !self.intersects(Self::FROM_ANY_METHODS) {
+    pub fn check_method_allowed(self, method: Option<&request::RequestMethod>) -> bool {
+        if !self.has_method_constraint() {
             return true;
         }
         let Some(method) = method else {
@@ -191,7 +207,9 @@ impl NetworkFilterMask {
         if method_mask.is_empty() {
             return false;
         }
-        self.contains(method_mask)
+        let exclusions = (self & Self::EXCLUDED_METHODS).bits();
+        self.intersects(method_mask)
+            || exclusions != 0 && exclusions & (method_mask.bits() << METHOD_EXCLUSION_SHIFT) == 0
     }
 }
 
@@ -239,11 +257,6 @@ pub trait NetworkFilterMaskHelper {
     }
 
     #[inline]
-    fn is_plain(&self) -> bool {
-        !self.is_regex()
-    }
-
-    #[inline]
     fn third_party(&self) -> bool {
         self.has_flag(NetworkFilterMask::THIRD_PARTY)
     }
@@ -270,7 +283,8 @@ pub trait NetworkFilterMaskHelper {
             // explicit `$document` option to apply uBO-style.
             // See also: https://github.com/uBlockOrigin/uBlock-issues/issues/1501
             NetworkFilterMask::FROM_DOCUMENT => {
-                self.has_flag(NetworkFilterMask::FROM_DOCUMENT) || self.is_exception()
+                self.has_flag(NetworkFilterMask::FROM_DOCUMENT)
+                    || self.is_exception() && !self.has_flag(NetworkFilterMask::EXCLUDED_DOCUMENT)
             }
             mask => self.has_flag(mask),
         }
@@ -296,7 +310,12 @@ impl From<&request::RequestMethod> for NetworkFilterMask {
             request::RequestMethod::Get => NetworkFilterMask::FROM_GET,
             request::RequestMethod::Head => NetworkFilterMask::FROM_HEAD,
             request::RequestMethod::Post => NetworkFilterMask::FROM_POST,
-            _ => NetworkFilterMask::NONE,
+            request::RequestMethod::Connect => NetworkFilterMask::FROM_CONNECT,
+            request::RequestMethod::Delete => NetworkFilterMask::FROM_DELETE,
+            request::RequestMethod::Options => NetworkFilterMask::FROM_OPTIONS,
+            request::RequestMethod::Patch => NetworkFilterMask::FROM_PATCH,
+            request::RequestMethod::Put => NetworkFilterMask::FROM_PUT,
+            request::RequestMethod::Other => NetworkFilterMask::NONE,
         }
     }
 }
@@ -414,16 +433,11 @@ pub struct NetworkFilter<'a> {
     pub opt_not_domains: Option<Vec<Hash>>,
     pub opt_to_domains: Option<Vec<Hash>>,
     pub opt_not_to_domains: Option<Vec<Hash>>,
-    /// `true` when all positive `$to=` destinations are too common (single-label, e.g. `com`) to
-    /// be used as an index key. Such filters are only kept if they can be indexed by something
-    /// else (see `NetworkFilterListBuilder::add_filter`).
-    #[serde(default)]
-    pub(crate) to_only_broad: bool,
     /// Used for `$redirect`, `$redirect-rule`, `$csp`, and `$removeparam` - only one of which is
     /// supported per-rule.
-    pub modifier_option: Option<&'a str>,
+    pub modifier_option: Option<Cow<'a, str>>,
     pub hostname: Option<Cow<'a, str>>,
-    pub(crate) tag: Option<&'a str>,
+    pub(crate) tag: Option<Cow<'a, str>>,
 
     pub raw_line: Option<Cow<'a, str>>,
 
@@ -452,8 +466,11 @@ fn validate_options(options: &[NetworkFilterOption<'_>]) -> Result<(), NetworkFi
     let mut has_csp = false;
     let mut has_content_type = false;
     let mut modifier_options = 0;
+    let mut has_popup = false;
     for option in options {
-        if matches!(option, NetworkFilterOption::Csp(..)) {
+        if matches!(option, NetworkFilterOption::Popup(true)) {
+            has_popup = true;
+        } else if matches!(option, NetworkFilterOption::Csp(..)) {
             has_csp = true;
             modifier_options += 1;
         } else if option.is_content_type() {
@@ -468,6 +485,9 @@ fn validate_options(options: &[NetworkFilterOption<'_>]) -> Result<(), NetworkFi
     }
     if modifier_options > 1 {
         return Err(NetworkFilterError::MultipleModifierOptions);
+    }
+    if has_popup && modifier_options != 0 {
+        return Err(NetworkFilterError::UnrecognisedOption);
     }
 
     Ok(())
@@ -495,7 +515,18 @@ fn hash_pipe_delimited_domains(
     let mut opt_not_domains_array: Vec<Hash> = vec![];
 
     for (enabled, domain) in domains {
-        let domain_hash = utils::fast_hash(domain);
+        let domain = domain.trim_end_matches('.');
+        let canonical = if domain.starts_with('[') && domain.ends_with(']') {
+            domain[1..domain.len() - 1]
+                .parse::<std::net::Ipv6Addr>()
+                .ok()
+                .map(|address| Cow::Owned(format!("[{address}]")))
+        } else if !domain.is_ascii() {
+            decode_hostname(domain.as_bytes()).ok()
+        } else {
+            None
+        };
+        let domain_hash = utils::fast_hash(canonical.as_deref().unwrap_or(domain));
         if !enabled {
             opt_not_domains_array.push(domain_hash);
         } else {
@@ -509,54 +540,6 @@ fn hash_pipe_delimited_domains(
         opt_domains,
         opt_not_domains,
     );
-}
-
-/// Hashes `$to=` domains.
-///
-/// Single-label positives (`com`, `net`, …) are too common to use as index keys:
-/// - If any specific positive exists, broad positives are dropped entirely (they are not
-///   matched either), e.g. `$to=domain.com|net` only matches `domain.com`.
-/// - If positives are only broad, they are kept for match-time checks; the filter builder then
-///   keeps the filter only if it can be indexed by something else (pattern/hostname tokens or
-///   `$domain=`/`$from=`).
-///
-/// Returns `true` when the stored positives are only broad single-label destinations.
-fn hash_pipe_delimited_to_domains(
-    domains: Vec<(bool, &str)>,
-    opt_domains: &mut Option<Vec<Hash>>,
-    opt_not_domains: &mut Option<Vec<Hash>>,
-) -> bool {
-    let mut specific: Vec<Hash> = vec![];
-    let mut broad: Vec<Hash> = vec![];
-    let mut opt_not_domains_array: Vec<Hash> = vec![];
-
-    for (enabled, domain) in domains {
-        if !enabled {
-            opt_not_domains_array.push(utils::fast_hash(domain));
-            continue;
-        }
-        let domain_hash = utils::fast_hash(domain);
-        if is_broad_to_domain(domain) {
-            broad.push(domain_hash);
-        } else {
-            specific.push(domain_hash);
-        }
-    }
-
-    let only_broad = specific.is_empty() && !broad.is_empty();
-    let opt_domains_array = if specific.is_empty() { broad } else { specific };
-
-    finish_hashed_domains(
-        opt_domains_array,
-        opt_not_domains_array,
-        opt_domains,
-        opt_not_domains,
-    );
-    only_broad
-}
-
-fn is_broad_to_domain(domain: &str) -> bool {
-    crate::url_parser::is_public_suffix(domain)
 }
 
 fn finish_hashed_domains(
@@ -607,9 +590,9 @@ impl<'a> NetworkFilter<'a> {
         let mut opt_not_domains: Option<Vec<Hash>> = None;
         let mut opt_to_domains: Option<Vec<Hash>> = None;
         let mut opt_not_to_domains: Option<Vec<Hash>> = None;
-        let mut to_only_broad = false;
 
         let mut modifier_option: Option<&'a str> = None;
+        let mut has_popup = false;
         let mut tag: Option<&'a str> = None;
 
         if parsed.exception {
@@ -629,16 +612,6 @@ impl<'a> NetworkFilter<'a> {
                 };
             }
 
-            macro_rules! apply_method {
-                ($method:ident, $enabled:ident) => {
-                    if $enabled {
-                        method_mask_positive.set(NetworkFilterMask::$method, true);
-                    } else {
-                        method_mask_negative.set(NetworkFilterMask::$method, true);
-                    }
-                };
-            }
-
             options.into_iter().for_each(|option| {
                 match option {
                     NetworkFilterOption::Domain(domains) => {
@@ -649,7 +622,7 @@ impl<'a> NetworkFilter<'a> {
                         );
                     }
                     NetworkFilterOption::To(domains) => {
-                        to_only_broad = hash_pipe_delimited_to_domains(
+                        hash_pipe_delimited_domains(
                             domains,
                             &mut opt_to_domains,
                             &mut opt_not_to_domains,
@@ -695,8 +668,8 @@ impl<'a> NetworkFilter<'a> {
                     NetworkFilterOption::Generichide => {
                         features_mask.set(NetworkFilterFeaturesMask::GENERIC_HIDE, true)
                     }
-                    NetworkFilterOption::Document => {
-                        cpt_mask_positive.set(NetworkFilterMask::FROM_DOCUMENT, true)
+                    NetworkFilterOption::Document(enabled) => {
+                        apply_content_type!(FROM_DOCUMENT, enabled)
                     }
                     NetworkFilterOption::Image(enabled) => apply_content_type!(FROM_IMAGE, enabled),
                     NetworkFilterOption::Media(enabled) => apply_content_type!(FROM_MEDIA, enabled),
@@ -705,6 +678,7 @@ impl<'a> NetworkFilter<'a> {
                     }
                     NetworkFilterOption::Other(enabled) => apply_content_type!(FROM_OTHER, enabled),
                     NetworkFilterOption::Ping(enabled) => apply_content_type!(FROM_PING, enabled),
+                    NetworkFilterOption::Popup(enabled) => has_popup |= enabled,
                     NetworkFilterOption::Script(enabled) => {
                         apply_content_type!(FROM_SCRIPT, enabled)
                     }
@@ -724,10 +698,11 @@ impl<'a> NetworkFilter<'a> {
                     NetworkFilterOption::All => apply_content_type!(FROM_ALL_TYPES, true),
                     NetworkFilterOption::Method(methods) => {
                         for (enabled, method) in methods {
-                            match method {
-                                HttpMethod::Get => apply_method!(FROM_GET, enabled),
-                                HttpMethod::Head => apply_method!(FROM_HEAD, enabled),
-                                HttpMethod::Post => apply_method!(FROM_POST, enabled),
+                            let flag = NetworkFilterMask::from(&method);
+                            if enabled {
+                                method_mask_positive.insert(flag);
+                            } else {
+                                method_mask_negative.insert(flag);
                             }
                         }
                     }
@@ -735,13 +710,18 @@ impl<'a> NetworkFilter<'a> {
             });
         }
 
+        // A popup-only filter has no request-stage verdict.
+        if has_popup && cpt_mask_positive.is_empty() {
+            return Err(NetworkFilterError::UnrecognisedOption);
+        }
         mask |= cpt_mask_positive;
 
         // If any negated "network" types were set, then implicitly enable all network types.
         // The negated types will be applied later.
         //
         // This doesn't apply to removeparam filters.
-        if !features_mask.contains(NetworkFilterFeaturesMask::IS_REMOVEPARAM)
+        if !has_popup
+            && !features_mask.contains(NetworkFilterFeaturesMask::IS_REMOVEPARAM)
             && (cpt_mask_negative & NetworkFilterMask::FROM_NETWORK_TYPES)
                 != NetworkFilterMask::NONE
         {
@@ -778,6 +758,16 @@ impl<'a> NetworkFilter<'a> {
 
         let pattern = &line[parsed.pattern.start..parsed.pattern.end];
 
+        if parsed.pattern.left_anchor.is_none()
+            && !(pattern.starts_with('/') && pattern.ends_with('/'))
+            && let Some((start, end, width)) = select_unanchored_token(pattern)
+        {
+            mask.set(NetworkFilterMask::TOKEN_BOUNDARY, start == 0);
+            mask.set(
+                NetworkFilterMask::TOKEN_END_BOUNDARY,
+                end == pattern.len() && width < 7,
+            );
+        }
         let is_regex = check_is_regex(pattern);
         mask.set(NetworkFilterMask::IS_REGEX, is_regex);
 
@@ -798,18 +788,16 @@ impl<'a> NetworkFilter<'a> {
         let (mut filter_index_start, mut filter_index_end) = (0, pattern.len());
 
         if let Some(NetworkFilterLeftAnchor::DoublePipe) = parsed.pattern.left_anchor {
+            let authority_start = if pattern.starts_with('[') {
+                pattern.find(']').map_or(0, |end| end + 1)
+            } else {
+                0
+            };
+            let separator = pattern[authority_start..]
+                .find(['/', '^', '*', ':', '?', '#'])
+                .map(|index| authority_start + index);
             if is_regex {
-                // Split at the first '/', '*' or '^' character to get the hostname
-                // and then the pattern.
-                // TODO - this could be made more efficient if we could match between two
-                // indices. Once again, we have to do more work than is really needed.
-                static SEPARATOR: LazyLock<Regex> = LazyLock::new(|| Regex::new("[/^*]").unwrap());
-                if let Some(first_separator) = SEPARATOR.find(pattern) {
-                    let first_separator_start = first_separator.start();
-                    // NOTE: `first_separator` shall never be -1 here since `IS_REGEX` is true.
-                    // This means there must be at least an occurrence of `*` or `^`
-                    // somewhere.
-
+                if let Some(first_separator_start) = separator {
                     // If the first separator is a wildcard, included in hostname
                     if first_separator_start < pattern.len()
                         && pattern[first_separator_start..=first_separator_start].starts_with('*')
@@ -823,7 +811,8 @@ impl<'a> NetworkFilter<'a> {
                     // If the only symbol remaining for the selector is '^' then ignore it
                     // but set the filter as right anchored since there should not be any
                     // other label on the right
-                    if filter_index_end - filter_index_start == 1
+                    if !end_url_anchor
+                        && filter_index_end - filter_index_start == 1
                         && pattern[filter_index_start..].starts_with('^')
                     {
                         mask.set(NetworkFilterMask::IS_REGEX, false);
@@ -838,9 +827,7 @@ impl<'a> NetworkFilter<'a> {
                     }
                 }
             } else {
-                // Look for next /
-                let slash_index = find_char(b'/', pattern.as_bytes());
-                slash_index
+                separator
                     .map(|i| {
                         hostname = Some(&pattern.as_bytes()[..i]);
                         filter_index_start += i;
@@ -854,8 +841,8 @@ impl<'a> NetworkFilter<'a> {
             }
         }
 
-        // Remove trailing '*'
-        if filter_index_end > filter_index_start && pattern.ends_with('*') {
+        // A trailing wildcard is redundant only when matching can stop before the URL ends.
+        if !end_url_anchor && filter_index_end > filter_index_start && pattern.ends_with('*') {
             filter_index_end -= 1;
         }
 
@@ -899,10 +886,13 @@ impl<'a> NetworkFilter<'a> {
             }
         }
 
+        if filter_index_end == filter_index_start {
+            mask.remove(NetworkFilterMask::IS_REGEX);
+        }
         let filter = if filter_index_end > filter_index_start {
             let filter_str = &pattern[filter_index_start..filter_index_end];
             mask.set(NetworkFilterMask::IS_REGEX, check_is_regex(filter_str));
-            if mask.contains(NetworkFilterMask::MATCH_CASE) {
+            if mask.contains(NetworkFilterMask::MATCH_CASE) || mask.is_complete_regex() {
                 Some(Cow::Borrowed(filter_str))
             } else {
                 Some(cow_ascii_lowercase(filter_str))
@@ -913,14 +903,21 @@ impl<'a> NetworkFilter<'a> {
 
         // TODO: ignore hostname anchor is not hostname provided
 
-        let hostname_decoded = hostname.map(decode_hostname).transpose()?;
+        let hostname_decoded = hostname
+            .map(|host| {
+                if mask.contains(NetworkFilterMask::IS_HOSTNAME_REGEX) && host.is_ascii() {
+                    // A wildcard can split an ASCII IDNA label before it is a complete hostname.
+                    let prefix =
+                        std::str::from_utf8(host).map_err(|_| NetworkFilterError::PunycodeError)?;
+                    Ok(cow_ascii_lowercase(prefix))
+                } else {
+                    decode_hostname(host)
+                }
+            })
+            .transpose()?;
 
         if features_mask.contains(NetworkFilterFeaturesMask::GENERIC_HIDE) && !parsed.exception {
             return Err(NetworkFilterError::GenericHideWithoutException);
-        }
-
-        if features_mask.contains(NetworkFilterFeaturesMask::IS_REMOVEPARAM) && parsed.exception {
-            return Err(NetworkFilterError::RemoveparamWithException);
         }
 
         // uBlock Origin would block main document `https://example.com` requests with all of the
@@ -944,20 +941,18 @@ impl<'a> NetworkFilter<'a> {
         }
         // Finally, apply any explicitly negated request types
         mask &= !cpt_mask_negative;
+        mask.set(
+            NetworkFilterMask::EXCLUDED_DOCUMENT,
+            cpt_mask_negative.contains(NetworkFilterMask::FROM_DOCUMENT),
+        );
 
-        if !method_mask_positive.is_empty() || !method_mask_negative.is_empty() {
-            mask |= method_mask_positive;
-            if (method_mask_negative & NetworkFilterMask::FROM_ANY_METHODS)
-                != NetworkFilterMask::NONE
-                && (method_mask_positive & NetworkFilterMask::FROM_ANY_METHODS).is_empty()
-            {
-                mask |= NetworkFilterMask::FROM_ANY_METHODS;
-            }
-            mask &= !method_mask_negative;
-        }
+        mask |= method_mask_positive - method_mask_negative;
+        mask |= NetworkFilterMask::from_bits_retain(
+            method_mask_negative.bits() << METHOD_EXCLUSION_SHIFT,
+        );
 
         if features_mask.contains(NetworkFilterFeaturesMask::GENERIC_HIDE)
-            && mask.intersects(NetworkFilterMask::FROM_ANY_METHODS)
+            && mask.has_method_constraint()
         {
             return Err(NetworkFilterError::MethodWithGenerichide);
         }
@@ -979,14 +974,13 @@ impl<'a> NetworkFilter<'a> {
             opt_not_domains,
             opt_to_domains,
             opt_not_to_domains,
-            to_only_broad,
-            tag,
+            tag: tag.map(Cow::Borrowed),
             raw_line: if debug {
                 Some(Cow::Borrowed(line))
             } else {
                 None
             },
-            modifier_option,
+            modifier_option: modifier_option.map(Cow::Borrowed),
             id: utils::fast_hash(line),
         })
     }
@@ -1035,7 +1029,6 @@ impl<'a> NetworkFilter<'a> {
             opt_not_domains: None,
             opt_to_domains: None,
             opt_not_to_domains: None,
-            to_only_broad: false,
             tag: None,
             raw_line: if debug { Some(Cow::Owned(rule)) } else { None },
             modifier_option: None,
@@ -1043,14 +1036,40 @@ impl<'a> NetworkFilter<'a> {
         })
     }
 
+    pub(crate) fn into_owned(self) -> NetworkFilter<'static> {
+        let own = |part: Cow<'_, str>| Cow::Owned(part.into_owned());
+        NetworkFilter {
+            mask: self.mask,
+            features_mask: self.features_mask,
+            filter: match self.filter {
+                FilterPart::Empty => FilterPart::Empty,
+                FilterPart::Simple(part) => FilterPart::Simple(own(part)),
+                FilterPart::AnyOf(parts) => FilterPart::AnyOf(parts.into_iter().map(own).collect()),
+            },
+            opt_domains: self.opt_domains,
+            opt_not_domains: self.opt_not_domains,
+            opt_to_domains: self.opt_to_domains,
+            opt_not_to_domains: self.opt_not_to_domains,
+            modifier_option: self.modifier_option.map(own),
+            hostname: self.hostname.map(own),
+            tag: self.tag.map(own),
+            raw_line: self.raw_line.map(own),
+            id: self.id,
+        }
+    }
+
     pub fn get_id(&self) -> Hash {
+        self.id_with_source_domains(self.opt_domains.as_ref())
+    }
+
+    pub(crate) fn id_with_source_domains(&self, domains: Option<&Vec<Hash>>) -> Hash {
         compute_filter_id(
-            self.modifier_option,
+            self.modifier_option.as_deref(),
             self.mask,
             self.features_mask,
             &self.filter,
             self.hostname.as_deref(),
-            self.opt_domains.as_ref(),
+            domains,
             self.opt_not_domains.as_ref(),
             self.opt_to_domains.as_ref(),
             self.opt_not_to_domains.as_ref(),
@@ -1079,9 +1098,9 @@ impl<'a> NetworkFilter<'a> {
         // Get tokens from filter
         match &self.filter {
             FilterPart::Simple(f) if !self.is_complete_regex() => {
-                let skip_last_token =
-                    (self.is_plain() || self.is_regex()) && !self.is_right_anchor();
-                let skip_first_token = self.is_right_anchor();
+                // An unanchored edge can meet the middle of a request token.
+                let skip_last_token = !self.is_right_anchor();
+                let skip_first_token = !self.is_left_anchor() || self.is_hostname_anchor();
 
                 utils::tokenize_filter_to(
                     f.as_ref(),
@@ -1105,16 +1124,6 @@ impl<'a> NetworkFilter<'a> {
             if let Some(last_dot_pos) = last_dot_pos {
                 utils::tokenize_to(&hostname.as_ref()[..last_dot_pos], tokens_buffer);
             }
-        }
-
-        if tokens_buffer.is_empty()
-            && self
-                .features_mask
-                .contains(NetworkFilterFeaturesMask::IS_REMOVEPARAM)
-            && let Some(removeparam) = &self.modifier_option
-            && VALID_PARAM.is_match(removeparam.as_ref())
-        {
-            utils::tokenize_to(&removeparam.to_ascii_lowercase(), tokens_buffer);
         }
 
         // If we got no tokens for the filter/hostname part, then we will dispatch
@@ -1244,7 +1253,7 @@ fn compute_filter_id(
 ) -> Hash {
     let mut hasher = FxHasher::default();
 
-    hasher.write_u64(u64::from(mask.bits()));
+    hasher.write_u64(mask.bits());
 
     // Exclude BAD_FILTER from the hash
     let features_mask_bits = features_mask.bits() & !NetworkFilterFeaturesMask::BAD_FILTER.bits();
@@ -1288,6 +1297,56 @@ fn compute_filter_id(
     }
 
     hasher.finish()
+}
+
+fn select_unanchored_token(pattern: &str) -> Option<(usize, usize, usize)> {
+    use std::collections::HashMap;
+
+    // Relative preferences inferred from pairwise merged-token probes against
+    // the pinned reference. Unknown tokens outrank one-letter and common tokens.
+    static COMMON: LazyLock<HashMap<&str, usize>> =
+        LazyLock::new(|| {
+            concat!(
+        "new|twitter|scripts|user|ajax|thumbs|width|news|imasdk|sites random|plugins|styles|",
+        "app|600|11|json|global|dist|player|embed|2018|false|main|default|ui|web|thumb|12|v2|",
+        "na|01|public|common|pl|us|uk|files|rsrc|ver|id|utag|ac|gstatic|core|icons|tv|v3|",
+        "googleapis|uploads|v1|google|icon|themes|logo|prod|eu|gif|api|02|jquery|org|2019|",
+        "php|co|media|html|image|en|facebook|fr|ru|amazon|ssl|http|svg|fonts|wp|content|cdn|",
+        "min|assets|img|de|net|static|png|css|images|jpg|www|js|com|https",
+    ).split('|').enumerate()
+        .flat_map(|(rank, words)| words.split_whitespace().map(move |word| (word, rank + 2)))
+        .collect()
+        });
+
+    let mut segments = pattern.split_inclusive(|ch| !super::network_matchers::is_url_token(ch));
+    let mut start = 0;
+    let mut best = None;
+    let mut best_rank = usize::MAX;
+    for segment in &mut segments {
+        let word = segment.trim_end_matches(|ch| !super::network_matchers::is_url_token(ch));
+        let end = start + word.len();
+        let width = word.len();
+        if width != 0
+            && (start == 0 || pattern.as_bytes()[start - 1] != b'*')
+            && (width >= 7 || pattern.as_bytes().get(end) != Some(&b'*'))
+        {
+            let rank = if width == 1 {
+                1
+            } else {
+                let lower = cow_ascii_lowercase(word);
+                COMMON.get(lower.as_ref()).copied().unwrap_or(0)
+            };
+            if rank < best_rank {
+                best = Some((start, end, width));
+                best_rank = rank;
+                if rank == 0 {
+                    break;
+                }
+            }
+        }
+        start += segment.len();
+    }
+    best
 }
 
 /// Check if the sub-string contained between the indices start and end is a

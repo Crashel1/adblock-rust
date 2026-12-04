@@ -1,11 +1,12 @@
 //! Holds [`Blocker`], which handles all network-based adblocking queries.
 
-use memchr::{memchr as find_char, memrchr as find_char_reverse};
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ops::DerefMut;
 use std::sync::OnceLock;
 
+use crate::filters::abstract_network::parameter_regex;
 use crate::filters::fb_network_builder::NetworkFilterListId;
 use crate::filters::filter_data_context::FilterDataContextRef;
 use crate::filters::network::NetworkFilterMaskHelper;
@@ -18,6 +19,8 @@ use crate::sourcemap::FilterRuleDebugInfo;
 /// Describes how a particular network request should be handled.
 #[derive(Debug, Serialize, Default)]
 pub struct BlockerResult {
+    /// The matching backend exhausted its bound before confirming a verdict.
+    pub regex_incomplete: bool,
     /// Represents any matched blocking rule.
     /// If you just need to check whether or not to block the request, use
     /// [BlockerResult::should_block].
@@ -53,6 +56,9 @@ pub struct BlockerResult {
     /// should be blocked. The `redirect-rule` option can produce a redirection
     /// that's only applied if another blocking filter matches a request.
     pub redirect: Option<String>,
+    /// Numeric priority and selector of an important replacement that matches every source.
+    #[serde(skip)]
+    pub guaranteed_important_redirect: Option<(i32, String)>,
     /// `removeparam` may remove URL parameters. If the original request URL was
     /// modified at all, the new version will be here. This should be used
     /// as long as the request is not blocked.
@@ -66,11 +72,37 @@ impl BlockerResult {
     }
 }
 
+/// Splits a replacement selector into the resource name and numeric priority.
+pub fn redirect_selector(token: &str) -> (&str, i32) {
+    token
+        .rsplit_once(':')
+        .and_then(|(name, priority)| Some((name, priority.parse().ok()?)))
+        .unwrap_or((token, 0))
+}
+
 // only check for tags in tagged and exception rule buckets,
 // pass empty set for the rest
 fn get_no_tags() -> &'static HashSet<String> {
     static NO_TAGS: OnceLock<HashSet<String>> = OnceLock::new();
     NO_TAGS.get_or_init(&HashSet::new)
+}
+
+fn decode_parameter_value(value: &str) -> Cow<'_, str> {
+    if !value.contains('%') {
+        return Cow::Borrowed(value);
+    }
+    // A malformed escape prevents decoding the entire value, as with decodeURIComponent.
+    let bytes = value.as_bytes();
+    if value.match_indices('%').any(|(index, _)| {
+        !bytes
+            .get(index + 1..index + 3)
+            .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+    }) {
+        return Cow::Borrowed(value);
+    }
+    percent_encoding::percent_decode_str(value)
+        .decode_utf8()
+        .unwrap_or(Cow::Borrowed(value))
 }
 
 /// Stores network filters for efficient querying.
@@ -184,6 +216,7 @@ impl Blocker {
         if !request.is_supported {
             return BlockerResult::default();
         }
+        let prior_regex_errors = regex_manager.extended_runtime_errors();
 
         // Check the filters in the following order:
         // 1. $important (not subject to exceptions)
@@ -226,57 +259,41 @@ impl Blocker {
             self.redirects()
                 .check_all(request, get_no_tags(), regex_manager.deref_mut());
 
-        // Extract the highest priority redirect directive.
-        // 1. Exceptions - can bail immediately if found
-        // 2. Find highest priority non-exception redirect
-        let redirect_resource = {
-            let mut exceptions = vec![];
-            for redirect_filter in redirect_filters.iter() {
-                if redirect_filter.filter_mask.is_exception()
-                    && let Some(redirect) = redirect_filter.modifier_option.as_ref()
-                {
-                    exceptions.push(redirect);
-                }
+        let cancel_ordinary = redirect_filters.iter().any(|directive| {
+            directive.filter_mask.is_exception() && directive.modifier_option.as_deref() == Some("")
+        });
+        let mut winner = None;
+        for directive in &redirect_filters {
+            let important = directive.filter_mask.is_important();
+            if directive.filter_mask.is_exception() || (cancel_ordinary && !important) {
+                continue;
             }
-            let mut resource_and_priority = None;
-            for redirect_filter in redirect_filters.iter() {
-                if !redirect_filter.filter_mask.is_exception()
-                    && let Some(redirect) = redirect_filter.modifier_option.as_ref()
-                    && !exceptions.contains(&redirect)
-                {
-                    // parse redirect + priority
-                    let (resource, priority) =
-                        if let Some(idx) = find_char_reverse(b':', redirect.as_bytes()) {
-                            let priority_str = &redirect[idx + 1..];
-                            let resource = &redirect[..idx];
-                            if let Ok(priority) = priority_str.parse::<i32>() {
-                                (resource, priority)
-                            } else {
-                                (&redirect[..], 0)
-                            }
-                        } else {
-                            (&redirect[..], 0)
-                        };
-                    if let Some((_, p1)) = resource_and_priority {
-                        if priority > p1 {
-                            resource_and_priority = Some((resource, priority));
-                        }
-                    } else {
-                        resource_and_priority = Some((resource, priority));
-                    }
-                }
+            let Some(token) = directive.modifier_option.as_deref() else {
+                continue;
+            };
+            let (name, priority) = redirect_selector(token);
+            let rank = (priority, important);
+            if winner.as_ref().is_none_or(|(best, _, _, _)| rank > *best)
+                && let Some(resource) = resources.get_redirect_resource(name)
+            {
+                winner = Some((rank, token, resource, directive.source_independent));
             }
-            resource_and_priority.map(|(r, _)| r)
-        };
-
-        let redirect: Option<String> = redirect_resource.and_then(|resource_name| {
-            resources.get_redirect_resource(resource_name).or({
-                // It's acceptable to pass no redirection if no matching resource is loaded.
-                // TODO - it may be useful to return a status flag to indicate that this occurred.
-                #[cfg(test)]
-                eprintln!("Matched rule with redirect option but did not find corresponding resource to send");
-                None
-            })
+        }
+        let winner = winner.filter(|(_, token, _, _)| {
+            resources.redirect_allowed(redirect_selector(token).0, &request.request_type)
+        });
+        let guaranteed_important_redirect = winner
+            .as_ref()
+            .filter(|((_, important), _, _, source_independent)| *important && *source_independent)
+            .map(|((priority, _), token, _, _)| (*priority, (*token).to_owned()));
+        // A matching named exception cancels the selected ordinary directive.
+        let redirect = winner.and_then(|((_, important), token, resource, _)| {
+            (important
+                || !redirect_filters.iter().any(|directive| {
+                    directive.filter_mask.is_exception()
+                        && directive.modifier_option.as_deref() == Some(token)
+                }))
+            .then_some(resource)
         });
 
         let important = filter.is_some()
@@ -285,11 +302,12 @@ impl Blocker {
                 .map(|f| f.filter_mask.is_important())
                 .unwrap_or_else(|| false);
 
-        let rewritten_url = if important {
-            None
-        } else {
-            Self::apply_removeparam(&self.removeparam(), request, regex_manager.deref_mut())
-        };
+        let rewritten_url =
+            if important || ((filter.is_some() || matched_rule) && exception.is_none()) {
+                None
+            } else {
+                Self::apply_removeparam(&self.removeparam(), request, regex_manager.deref_mut())
+            };
 
         // If something has already matched before but we don't know what, still return a match
         let fallback_match = if matched_rule {
@@ -299,12 +317,14 @@ impl Blocker {
         };
 
         BlockerResult {
+            regex_incomplete: regex_manager.extended_runtime_errors() != prior_regex_errors,
             filter: filter
                 .map(|f| f.debug_data.unwrap_or(FilterRuleDebugInfo::default()))
                 .or(fallback_match),
             exception: exception.map(|f| f.debug_data.unwrap_or(FilterRuleDebugInfo::default())),
             important,
             redirect,
+            guaranteed_important_redirect,
             rewritten_url,
         }
     }
@@ -314,87 +334,98 @@ impl Blocker {
         request: &Request,
         regex_manager: &mut RegexManager,
     ) -> Option<String> {
-        /// Represents an `&`-separated argument from a URL query parameter string
-        enum QParam<'a> {
-            /// Just a key, e.g. `...&key&...`
-            KeyOnly(&'a str),
-            /// Key-value pair separated by an equal sign, e.g. `...&key=value&...`
-            KeyValue(&'a str, &'a str),
-        }
-
-        impl std::fmt::Display for QParam<'_> {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                match self {
-                    Self::KeyOnly(k) => write!(f, "{k}"),
-                    Self::KeyValue(k, v) => write!(f, "{k}={v}"),
-                }
-            }
+        enum Selector<'a> {
+            Name(&'a str),
+            Regex {
+                key: u64,
+                expression: &'a str,
+                insensitive: bool,
+            },
         }
 
         let url = &request.original_url;
-        // Only check for removeparam if there's a query string in the request URL
-        if let Some(i) = find_char(b'?', url.as_bytes()) {
-            // String indexing safety: indices come from `.len()` or `find_char` on individual ASCII
-            // characters (1 byte each), some plus 1.
-            let params_start = i + 1;
-            let hash_index = if let Some(j) = find_char(b'#', &url.as_bytes()[params_start..]) {
-                params_start + j
-            } else {
-                url.len()
-            };
-            let qparams = &url[params_start..hash_index];
-            let mut params: Vec<(QParam, bool)> = qparams
-                .split('&')
-                .map(|pair| {
-                    if let Some((k, v)) = pair.split_once('=') {
-                        QParam::KeyValue(k, v)
-                    } else {
-                        QParam::KeyOnly(pair)
-                    }
-                })
-                .map(|param| (param, true))
-                .collect();
-
-            let filters = removeparam_filters.check_all(request, get_no_tags(), regex_manager);
-            let mut rewrite = false;
-            for removeparam_filter in filters {
-                if let Some(removeparam) = &removeparam_filter.modifier_option {
-                    params.iter_mut().for_each(|(param, include)| {
-                        if let QParam::KeyValue(k, v) = param
-                            && !v.is_empty()
-                            && k == removeparam
-                        {
-                            *include = false;
-                            rewrite = true;
-                        }
-                    });
-                }
-            }
-            if rewrite {
-                let p = itertools::join(
-                    params
-                        .into_iter()
-                        .filter(|(_, include)| *include)
-                        .map(|(param, _)| param),
-                    "&",
-                );
-                let new_param_str = if p.is_empty() {
-                    String::from("")
-                } else {
-                    format!("?{p}")
-                };
-                Some(format!(
-                    "{}{}{}",
-                    &url[0..i],
-                    new_param_str,
-                    &url[hash_index..]
-                ))
-            } else {
-                None
-            }
-        } else {
-            None
+        let fragment_start = url.find('#').unwrap_or(url.len());
+        let (before, query) = url[..fragment_start].split_once('?')?;
+        if query.is_empty() {
+            return None;
         }
+
+        let filters = removeparam_filters.check_all(request, get_no_tags(), regex_manager);
+        let exceptions: HashSet<_> = filters
+            .iter()
+            .filter(|filter| {
+                filter.filter_mask.is_exception() && !filter.filter_mask.is_important()
+            })
+            .filter_map(|filter| filter.modifier_option.as_deref())
+            .collect();
+        let mut selectors = Vec::new();
+        for filter in filters
+            .iter()
+            .filter(|filter| !filter.filter_mask.is_exception())
+        {
+            let Some(value) = filter.modifier_option.as_deref() else {
+                continue;
+            };
+            if !filter.filter_mask.is_important()
+                && (exceptions.contains("") || exceptions.contains(value))
+            {
+                continue;
+            }
+            if value.is_empty() {
+                return Some(format!("{before}{}", &url[fragment_start..]));
+            }
+            let (negated, value) = value
+                .strip_prefix('~')
+                .map_or((false, value), |value| (true, value));
+            let selector = match parameter_regex(value) {
+                Some((expression, insensitive)) => Selector::Regex {
+                    key: filter.key,
+                    expression,
+                    insensitive,
+                },
+                None => Selector::Name(value),
+            };
+            selectors.push((selector, negated));
+        }
+        if selectors.is_empty() {
+            return None;
+        }
+
+        let mut changed = false;
+        let mut kept = Vec::new();
+        for pair in query.split_terminator('&') {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let mut regex_input = None;
+            let removed = selectors.iter().any(|(selector, negated)| match selector {
+                Selector::Name(key) => (*key == name) != *negated,
+                Selector::Regex {
+                    key,
+                    expression,
+                    insensitive,
+                } => {
+                    let input = regex_input
+                        .get_or_insert_with(|| format!("{name}={}", decode_parameter_value(value)));
+                    regex_manager
+                        .matches_parameter(*key, expression, *insensitive, input)
+                        .is_some_and(|matched| matched != *negated)
+                }
+            });
+            changed |= removed;
+            if !removed {
+                kept.push(if value.is_empty() { name } else { pair });
+            }
+        }
+        if !changed {
+            return None;
+        }
+        let mut output = String::with_capacity(url.len());
+        output.push_str(before);
+        if !kept.is_empty() {
+            output.push('?');
+            output.push_str(&kept.join("&"));
+        }
+        output.push_str(&url[fragment_start..]);
+        Some(output)
     }
 
     /// Given a "main_frame" or "subdocument" request, check if some content security policies

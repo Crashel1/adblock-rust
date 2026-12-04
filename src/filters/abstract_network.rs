@@ -1,12 +1,7 @@
 use memchr::memrchr as find_char_reverse;
 
 use super::network::NetworkFilterError;
-
-use regex::Regex;
-use std::sync::LazyLock;
-
-/// For now, only support `$removeparam` with simple alphanumeric/dash/underscore patterns.
-static VALID_PARAM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9_\-]+$").unwrap());
+use crate::request::RequestMethod;
 
 #[derive(Clone, Copy)]
 pub(crate) enum NetworkFilterLeftAnchor {
@@ -29,13 +24,6 @@ pub(crate) struct NetworkFilterPattern {
     pub(crate) start: usize,
     pub(crate) end: usize,
     pub(crate) right_anchor: Option<NetworkFilterRightAnchor>,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum HttpMethod {
-    Get,
-    Head,
-    Post,
 }
 
 /// Parses a pipe-delimited string of domains into a vector of domain entries with negation flags.
@@ -79,12 +67,13 @@ pub(crate) enum NetworkFilterOption<'a> {
     Csp(Option<&'a str>),
     Removeparam(&'a str),
     Generichide,
-    Document,
+    Document(bool),
     Image(bool),
     Media(bool),
     Object(bool),
     Other(bool),
     Ping(bool),
+    Popup(bool),
     Script(bool),
     Stylesheet(bool),
     Subdocument(bool),
@@ -92,14 +81,14 @@ pub(crate) enum NetworkFilterOption<'a> {
     Websocket(bool),
     Font(bool),
     All,
-    Method(Vec<(bool, HttpMethod)>),
+    Method(Vec<(bool, RequestMethod)>),
 }
 
 impl NetworkFilterOption<'_> {
     pub fn is_content_type(&self) -> bool {
         matches!(
             self,
-            Self::Document
+            Self::Document(..)
                 | Self::Image(..)
                 | Self::Media(..)
                 | Self::Object(..)
@@ -142,17 +131,15 @@ impl AbstractNetworkFilter<'_> {
             exception = true;
         }
 
-        let maybe_options_index: Option<usize> = find_char_reverse(b'$', line.as_bytes());
-
-        let mut options = None;
-        if let Some(options_index) = maybe_options_index {
-            filter_index_end = options_index;
-
-            // slicing here is safe; the first byte after '$' will be a character boundary
-            let raw_options = &line[filter_index_end + 1..];
-
-            options = Some(parse_filter_options(raw_options)?);
-        }
+        let options = if let Some((pattern, raw_options)) = split_network_rule_options(line) {
+            if raw_options.is_empty() {
+                return Err(NetworkFilterError::UnrecognisedOption);
+            }
+            filter_index_end = pattern.len();
+            Some(parse_filter_options(raw_options, exception)?)
+        } else {
+            None
+        };
 
         let left_anchor = if line[filter_index_start..].starts_with("||") {
             filter_index_start += 2;
@@ -187,22 +174,237 @@ impl AbstractNetworkFilter<'_> {
     }
 }
 
+fn closing_regex_slash(pattern: &str) -> Option<usize> {
+    if !pattern.starts_with('/') {
+        return None;
+    }
+    let bytes = pattern.as_bytes();
+    regex_slashes(pattern).find(|&index| {
+        let tail = &bytes[index + 1..];
+        tail.is_empty()
+            || matches!(tail, [b'$', first, ..] if first.is_ascii_alphanumeric() || *first == b'~')
+    })
+}
+
+fn regex_slashes(pattern: &str) -> impl Iterator<Item = usize> + '_ {
+    let mut escaped = false;
+    let mut in_class = false;
+    pattern
+        .bytes()
+        .enumerate()
+        .skip(1)
+        .filter_map(move |(index, byte)| {
+            if escaped {
+                escaped = false;
+                return None;
+            }
+            match byte {
+                b'\\' => escaped = true,
+                b'[' => in_class = true,
+                b']' => in_class = false,
+                b'/' if !in_class => return Some(index),
+                _ => {}
+            }
+            None
+        })
+}
+
+fn parameter_regex_start(option: &str) -> Option<usize> {
+    let (name, value) = option.split_once('=')?;
+    let predicate = match name {
+        "removeparam" | "queryprune" => value,
+        "header" | "responseheader" | "requestheader" => value.split_once(':')?.1,
+        _ => return None,
+    };
+    let regex = predicate.strip_prefix('~').unwrap_or(predicate);
+    regex.starts_with('/').then_some(option.len() - regex.len())
+}
+
+fn parameter_regex_end(pattern: &str, allow_options: bool) -> Option<(usize, bool)> {
+    regex_slashes(pattern).find_map(|end| {
+        let tail = &pattern[end + 1..];
+        let (insensitive, rest) = tail.strip_prefix('i').map_or((false, tail), |s| (true, s));
+        (rest.is_empty() || allow_options && rest.starts_with(',')).then_some((end, insensitive))
+    })
+}
+
+pub(crate) fn parameter_regex(pattern: &str) -> Option<(&str, bool)> {
+    pattern.strip_prefix('/')?;
+    let (end, insensitive) = parameter_regex_end(pattern, false)?;
+    Some((&pattern[..=end], insensitive))
+}
+
+/// Separates URL selectors from options containing regular expressions.
+pub fn split_network_rule_options(line: &str) -> Option<(&str, &str)> {
+    let pattern = line.strip_prefix("@@").unwrap_or(line);
+    let prefix = line.len() - pattern.len();
+    let regex_option = regex_option_separator(pattern);
+    let index = match closing_regex_slash(pattern) {
+        Some(end) if regex_option.is_some_and(|offset| offset < end) => prefix + regex_option?,
+        Some(end) if end + 1 == pattern.len() => return None,
+        Some(end) => prefix + end + 1,
+        None => regex_option
+            .map(|offset| prefix + offset)
+            .or_else(|| find_char_reverse(b'$', line.as_bytes()))?,
+    };
+    Some((&line[..index], &line[index + 1..]))
+}
+
+fn hostname_regex_offset(value: &str) -> Option<usize> {
+    let expression = value.strip_prefix('~').unwrap_or(value);
+    expression
+        .starts_with('/')
+        .then_some(value.len() - expression.len())
+}
+
+fn hostname_predicate_end(value: &str) -> Option<usize> {
+    if let Some(offset) = hostname_regex_offset(value) {
+        let end = offset + regex_slashes(&value[offset..]).next()? + 1;
+        match value.as_bytes().get(end) {
+            None | Some(b'|' | b',') => Some(end),
+            _ => None,
+        }
+    } else {
+        Some(value.find(['|', ',']).unwrap_or(value.len()))
+    }
+}
+
+/// Splits a hostname option without treating a regex's alternations as domain boundaries.
+pub fn hostname_predicates(mut value: &str) -> Option<Vec<&str>> {
+    let mut predicates = Vec::new();
+    loop {
+        let end = hostname_predicate_end(value)?;
+        predicates.push(&value[..end]);
+        match value.as_bytes().get(end) {
+            Some(b'|') => value = &value[end + 1..],
+            None => return Some(predicates),
+            _ => return None,
+        }
+    }
+}
+
+fn address_regex_option_end(option: &str) -> Option<usize> {
+    let (name, mut value) = option.split_once('=')?;
+    if name == "ipaddress" {
+        return hostname_regex_offset(value)
+            .and_then(|_| hostname_predicate_end(value))
+            .map(|width| name.len() + 1 + width);
+    }
+    if !matches!(name, "domain" | "from") {
+        return None;
+    }
+    let mut end = name.len() + 1;
+    let mut has_regex = false;
+    loop {
+        has_regex |= hostname_regex_offset(value).is_some();
+        let width = hostname_predicate_end(value)?;
+        end += width;
+        if value.as_bytes().get(width) != Some(&b'|') {
+            return has_regex.then_some(end);
+        }
+        end += 1;
+        value = &value[width + 1..];
+    }
+}
+
+fn regex_option_separator(pattern: &str) -> Option<usize> {
+    let mut dollars = pattern.match_indices('$').peekable();
+    while let Some((index, _)) = dollars.next() {
+        let limit = dollars.peek().map_or(pattern.len(), |&(i, _)| i);
+        let options = &pattern[index + 1..];
+        let mut offset = 0;
+        for field in pattern[index + 1..limit].split(',') {
+            if reason_option_end(&options[offset..]).is_some() {
+                return Some(index);
+            }
+            if let Some(start) = parameter_regex_start(field)
+                && parameter_regex_end(&options[offset + start..], true).is_some()
+            {
+                return Some(index);
+            }
+            if matches!(
+                field.split_once('='),
+                Some(("domain" | "from" | "ipaddress", _))
+            ) && address_regex_option_end(&options[offset..]).is_some()
+            {
+                return Some(index);
+            }
+            offset += field.len() + 1;
+        }
+    }
+    None
+}
+
+fn reason_option_end(options: &str) -> Option<usize> {
+    let reason = options.strip_prefix("reason=")?;
+    let mut escaped = false;
+    let mut quote = match reason.as_bytes().first() {
+        Some(&delimiter @ (b'\'' | b'"')) => Some(delimiter),
+        _ => None,
+    };
+    for (index, byte) in reason
+        .bytes()
+        .enumerate()
+        .skip(usize::from(quote.is_some()))
+    {
+        if escaped {
+            escaped = false;
+        } else if byte == b'\\' {
+            escaped = true;
+        } else if quote == Some(byte) {
+            quote = None;
+        } else if byte == b',' && quote.is_none() {
+            return Some("reason=".len() + index);
+        }
+    }
+    quote.is_none().then_some(options.len())
+}
+
+fn first_option(options: &str) -> (&str, Option<&str>) {
+    let comma = options.find(',').unwrap_or(options.len());
+    let end = if let Some(start) = parameter_regex_start(&options[..comma])
+        && let Some((end, insensitive)) = parameter_regex_end(&options[start..], true)
+    {
+        start + end + 1 + usize::from(insensitive)
+    } else {
+        address_regex_option_end(options)
+            .or_else(|| reason_option_end(options))
+            .unwrap_or(comma)
+    };
+    (&options[..end], options.get(end + 1..))
+}
+
+/// Yields top-level network rule options.
+pub fn network_rule_options(raw_options: &str) -> impl Iterator<Item = &str> {
+    let mut remaining = Some(raw_options);
+    std::iter::from_fn(move || {
+        let (option, rest) = first_option(remaining?);
+        remaining = rest;
+        Some(option)
+    })
+}
+
 fn parse_filter_options<'a>(
     raw_options: &'a str,
+    exception: bool,
 ) -> Result<Vec<NetworkFilterOption<'a>>, NetworkFilterError> {
     let mut result = vec![];
 
-    for raw_option in raw_options.split(',') {
+    for raw_option in network_rule_options(raw_options) {
+        if !raw_option.is_empty() && raw_option.bytes().all(|byte| byte == b'_') {
+            continue;
+        }
         // Check for negation: ~option
         let negation = raw_option.starts_with('~');
         let maybe_negated_option = raw_option.trim_start_matches('~');
 
         // Check for options: option=value1|value2
-        let mut option_and_values = maybe_negated_option.splitn(2, '=');
-        let (option, value) = (
-            option_and_values.next().unwrap(),
-            option_and_values.next().unwrap_or_default(),
-        );
+        let (option, argument) = maybe_negated_option
+            .split_once('=')
+            .map_or((maybe_negated_option, None), |(option, value)| {
+                (option, Some(value))
+            });
+        let value = argument.unwrap_or_default();
 
         result.push(match (option, negation) {
             ("domain", _) | ("from", _) => {
@@ -226,16 +428,19 @@ fn parse_filter_options<'a>(
                 return Err(NetworkFilterError::NegatedRedirection);
             }
             ("redirect", false) | ("rewrite", false) => {
-                // Ignore this filter if no redirection resource is specified
                 if value.is_empty() {
-                    return Err(NetworkFilterError::EmptyRedirection);
+                    if exception && option == "redirect" && argument.is_none() {
+                        NetworkFilterOption::RedirectRule(value)
+                    } else {
+                        return Err(NetworkFilterError::EmptyRedirection);
+                    }
+                } else {
+                    NetworkFilterOption::Redirect(value)
                 }
-
-                NetworkFilterOption::Redirect(value)
             }
             ("redirect-rule", true) => return Err(NetworkFilterError::NegatedRedirection),
             ("redirect-rule", false) => {
-                if value.is_empty() {
+                if value.is_empty() && !(exception && argument.is_none()) {
                     return Err(NetworkFilterError::EmptyRedirection);
                 }
 
@@ -244,13 +449,12 @@ fn parse_filter_options<'a>(
             ("csp", _) => {
                 NetworkFilterOption::Csp(if !value.is_empty() { Some(value) } else { None })
             }
-            ("removeparam", true) => return Err(NetworkFilterError::NegatedRemoveparam),
-            ("removeparam", false) => {
-                if value.is_empty() {
+            ("removeparam" | "queryprune", true) => {
+                return Err(NetworkFilterError::NegatedRemoveparam);
+            }
+            ("removeparam" | "queryprune", false) => {
+                if argument == Some("") {
                     return Err(NetworkFilterError::EmptyRemoveparam);
-                }
-                if !VALID_PARAM.is_match(value) {
-                    return Err(NetworkFilterError::RemoveparamRegexUnsupported);
                 }
                 NetworkFilterOption::Removeparam(value)
             }
@@ -258,8 +462,7 @@ fn parse_filter_options<'a>(
                 return Err(NetworkFilterError::NegatedGenericHide);
             }
             ("generichide", false) | ("ghide", false) => NetworkFilterOption::Generichide,
-            ("document", true) | ("doc", true) => return Err(NetworkFilterError::NegatedDocument),
-            ("document", false) | ("doc", false) => NetworkFilterOption::Document,
+            ("document", _) | ("doc", _) => NetworkFilterOption::Document(!negation),
             ("image", negated) => NetworkFilterOption::Image(!negated),
             ("media", negated) => NetworkFilterOption::Media(!negated),
             ("object", negated) | ("object-subrequest", negated) => {
@@ -267,6 +470,7 @@ fn parse_filter_options<'a>(
             }
             ("other", negated) => NetworkFilterOption::Other(!negated),
             ("ping", negated) | ("beacon", negated) => NetworkFilterOption::Ping(!negated),
+            ("popup", negated) => NetworkFilterOption::Popup(!negated),
             ("script", negated) => NetworkFilterOption::Script(!negated),
             ("stylesheet", negated) | ("css", negated) => NetworkFilterOption::Stylesheet(!negated),
             ("subdocument", negated) | ("frame", negated) => {
@@ -284,7 +488,7 @@ fn parse_filter_options<'a>(
                 if value.is_empty() {
                     return Err(NetworkFilterError::UnrecognisedOption);
                 }
-                let methods: Vec<(bool, HttpMethod)> = value
+                let methods: Vec<_> = value
                     .split('|')
                     .filter_map(|method| {
                         let (enabled, name) = if let Some(negated) = method.strip_prefix('~') {
@@ -292,15 +496,10 @@ fn parse_filter_options<'a>(
                         } else {
                             (true, method)
                         };
-                        if name.eq_ignore_ascii_case("get") {
-                            Some((enabled, HttpMethod::Get))
-                        } else if name.eq_ignore_ascii_case("head") {
-                            Some((enabled, HttpMethod::Head))
-                        } else if name.eq_ignore_ascii_case("post") {
-                            Some((enabled, HttpMethod::Post))
-                        } else {
-                            None
-                        }
+                        name.parse::<RequestMethod>()
+                            .ok()
+                            .filter(|method| *method != RequestMethod::Other)
+                            .map(|method| (enabled, method))
                     })
                     .collect();
                 if methods.is_empty() {
@@ -310,6 +509,14 @@ fn parse_filter_options<'a>(
             }
             (_, _) => return Err(NetworkFilterError::UnrecognisedOption),
         });
+    }
+    if exception
+        && result.iter().any(NetworkFilterOption::is_redirection)
+        && result
+            .iter()
+            .any(|option| matches!(option, NetworkFilterOption::Important))
+    {
+        return Err(NetworkFilterError::UnrecognisedOption);
     }
     Ok(result)
 }

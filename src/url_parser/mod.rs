@@ -28,21 +28,30 @@ struct DefaultResolver;
 #[cfg(feature = "embedded-domain-resolver")]
 impl ResolvesDomain for DefaultResolver {
     fn get_host_domain(&self, host: &str) -> (usize, usize) {
-        use addr::parser::DomainName;
+        use addr::parser::{DnsName, DomainName};
         use addr::psl::List;
 
         if host.is_empty() {
-            (0, 0)
-        } else {
-            match List.parse_domain_name(host) {
-                Err(_e) => (0, host.len()),
-                Ok(domain) => {
-                    let host_len = host.len();
-                    let domain_len = domain.root().unwrap_or_else(|| domain.suffix()).len();
-                    (host_len - domain_len, host_len)
-                }
-            }
+            return (0, 0);
         }
+        let host_len = host.len();
+        let domain_len = match List.parse_domain_name(host) {
+            Ok(domain) => domain.root().unwrap_or_else(|| domain.suffix()).len(),
+            Err(_)
+                if host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_err() =>
+            {
+                // URL hosts can contain DNS labels that domain registries reject.
+                List.parse_dns_name(host)
+                    .ok()
+                    .and_then(|parsed| parsed.root())
+                    .map_or(host_len, str::len)
+            }
+            Err(_) => host_len,
+        };
+        (host_len - domain_len, host_len)
     }
 
     fn is_public_suffix(&self, domain: &str) -> bool {
@@ -106,6 +115,7 @@ pub struct RequestUrl {
     schema_end: usize,
     pub hostname_pos: (usize, usize),
     domain: (usize, usize),
+    canonical_host: Option<String>,
 }
 
 impl RequestUrl {
@@ -113,32 +123,78 @@ impl RequestUrl {
         &self.url[..self.schema_end]
     }
     pub fn hostname(&self) -> &str {
-        &self.url[self.hostname_pos.0..self.hostname_pos.1]
+        self.canonical_host
+            .as_deref()
+            .unwrap_or(&self.url[self.hostname_pos.0..self.hostname_pos.1])
     }
     pub fn domain(&self) -> &str {
-        &self.url[self.hostname_pos.0 + self.domain.0..self.hostname_pos.0 + self.domain.1]
+        &self.hostname()[self.domain.0..self.domain.1]
     }
 }
 
 /// Return the start and end indices of the domain of the given hostname.
 pub(crate) fn get_host_domain(host: &str) -> (usize, usize) {
-    #[cfg(not(feature = "embedded-domain-resolver"))]
-    let domain_resolver = DOMAIN_RESOLVER.get().expect("An external domain resolver must be set when the `embedded-domain-resolver` feature is disabled.");
-    #[cfg(feature = "embedded-domain-resolver")]
-    let domain_resolver = DefaultResolver;
-
-    domain_resolver.get_host_domain(host)
+    let host = host.trim_end_matches('.');
+    if let Some((index, _)) = host.rmatch_indices('.').nth(3)
+        && host[index + 1..].parse::<std::net::Ipv4Addr>().is_ok()
+    {
+        return (index + 1, host.len());
+    }
+    if host.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return domain_resolver().get_host_domain(&host.to_ascii_lowercase());
+    }
+    domain_resolver().get_host_domain(host)
 }
 
-/// Return whether `domain` is itself only a public suffix (e.g. `co.uk` or
-/// `com`), rather than a specific registrable domain.
 pub(crate) fn is_public_suffix(domain: &str) -> bool {
-    #[cfg(not(feature = "embedded-domain-resolver"))]
-    let domain_resolver = DOMAIN_RESOLVER.get().expect("An external domain resolver must be set when the `embedded-domain-resolver` feature is disabled.");
-    #[cfg(feature = "embedded-domain-resolver")]
-    let domain_resolver = DefaultResolver;
+    if domain.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return domain_resolver().is_public_suffix(&domain.to_ascii_lowercase());
+    }
+    domain_resolver().is_public_suffix(domain)
+}
 
-    domain_resolver.is_public_suffix(domain)
+fn domain_resolver() -> &'static dyn ResolvesDomain {
+    #[cfg(not(feature = "embedded-domain-resolver"))]
+    return DOMAIN_RESOLVER.get().expect("An external domain resolver must be set when the `embedded-domain-resolver` feature is disabled.").as_ref();
+    #[cfg(feature = "embedded-domain-resolver")]
+    &DefaultResolver
+}
+
+/// The entity prefix shared by a valid, lowercase DNS root and every descendant,
+/// given the embedded public suffix resolver.
+#[cfg(feature = "embedded-domain-resolver")]
+pub fn stable_entity_prefix(root: &str) -> Option<&str> {
+    use addr::{parser::DomainName, psl::List};
+    use psl_types::List as _;
+
+    let suffix = List.parse_domain_name(root).ok()?.suffix();
+    let mut labels = root.as_bytes().rsplit(|byte| *byte == b'.');
+    let mut needs_child = false;
+    // If lookup did not ask for another label, any descendants yield the same suffix.
+    let suffix_info = List.find(std::iter::from_fn(|| {
+        let label = labels.next();
+        needs_child |= label.is_none();
+        label
+    }));
+    if needs_child || suffix_info.len != suffix.len() {
+        return None;
+    }
+    root.strip_suffix(suffix)?.strip_suffix('.')
+}
+
+pub(crate) fn entity_prefix<'a>(host: &'a str, domain: &str) -> Option<&'a str> {
+    let host = host.trim_end_matches('.');
+    let domain = domain.trim_end_matches('.');
+    let (_, suffix) = domain.split_once('.')?;
+    if (host == domain && is_public_suffix(domain))
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok()
+    {
+        return None;
+    }
+    host.strip_suffix(suffix)?.strip_suffix('.')
 }
 
 /// Return the string representation of the host (domain or IP address) for
@@ -150,11 +206,12 @@ pub(crate) fn is_public_suffix(domain: &str) -> bool {
 pub fn parse_url(url: &str) -> Option<RequestUrl> {
     let parsed = parser::Hostname::parse(url).ok();
     parsed.and_then(|h| match h.host_str() {
-        Some(_host) => Some(RequestUrl {
+        Some(host) => Some(RequestUrl {
             url: h.url_str().to_owned(),
             schema_end: h.scheme_end,
             hostname_pos: (h.host_start, h.host_end),
-            domain: get_host_domain(&h.url_str()[h.host_start..h.host_end]),
+            domain: get_host_domain(h.canonical_host.as_deref().unwrap_or(host)),
+            canonical_host: h.canonical_host,
         }),
         _ => None,
     })

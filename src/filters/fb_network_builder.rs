@@ -63,6 +63,8 @@ struct NetworkFilterListBuilder<'a, 'f> {
 pub(crate) struct NetworkRulesBuilder<'a, 'f> {
     lists: Vec<NetworkFilterListBuilder<'a, 'f>>,
     bad_filter_ids: HashSet<Hash>,
+    bad_filter_source_domains: HashMap<Hash, Vec<Hash>>,
+    scoped_rules: Vec<(NetworkFilter<'f>, NetworkFilterDebugData)>,
 }
 
 impl<'a, 'f> FlatSerialize<'a, EngineFlatBuilder<'a>>
@@ -116,6 +118,7 @@ impl<'a, 'f> FlatSerialize<'a, EngineFlatBuilder<'a>>
 
         let modifier_option = network_filter
             .modifier_option
+            .as_deref()
             .map(|s| builder.create_string(s));
 
         let hostname = network_filter
@@ -123,7 +126,10 @@ impl<'a, 'f> FlatSerialize<'a, EngineFlatBuilder<'a>>
             .as_ref()
             .map(|s| builder.create_string(s.as_ref()));
 
-        let tag = network_filter.tag.map(|s| builder.create_string(s));
+        let tag = network_filter
+            .tag
+            .as_deref()
+            .map(|s| builder.create_string(s));
 
         let mut filter_iter = network_filter.filter.iter();
         let filter_count = filter_iter.len();
@@ -182,32 +188,14 @@ impl<'a, 'f> NetworkFilterListBuilder<'a, 'f> {
         }
     }
 
-    fn add_filter(
+    fn add_filter<'line>(
         &mut self,
-        network_filter: NetworkFilter<'f>,
+        network_filter: NetworkFilter<'line>,
         debug_data: NetworkFilterDebugData,
         builder: &mut EngineFlatBuilder<'a>,
+        retain: fn(NetworkFilter<'line>) -> NetworkFilter<'f>,
     ) {
         let multi_tokens = network_filter.get_tokens(&mut self.tokens_buffer);
-
-        // `$to=` must not end up in a near-universal bucket. Skip the filter if:
-        //  1) All its positive `$to=` destinations are too common (e.g. `$to=com`) and there is no
-        //     more selective key (pattern/hostname tokens or `$domain=`/`$from=`);
-        //  2) it has only excluded `$to=~` destinations and would land in the catch-all bucket.
-        if network_filter.to_only_broad
-            && matches!(
-                multi_tokens,
-                FilterTokens::OptToDomains | FilterTokens::Empty
-            )
-        {
-            return;
-        }
-        if network_filter.opt_to_domains.is_none()
-            && network_filter.opt_not_to_domains.is_some()
-            && multi_tokens == FilterTokens::Empty
-        {
-            return;
-        }
 
         let id = network_filter.get_id();
 
@@ -253,8 +241,19 @@ impl<'a, 'f> NetworkFilterListBuilder<'a, 'f> {
             self.filters_to_optimize
                 .entry(0)
                 .or_default()
-                .push(network_filter.clone());
+                .push(retain(network_filter));
         }
+    }
+}
+
+impl<'a> NetworkRulesBuilder<'a, 'static> {
+    pub fn add_streamed(&mut self, filter: NetworkFilter<'_>, builder: &mut EngineFlatBuilder<'a>) {
+        self.add_retaining(
+            filter,
+            Default::default(),
+            builder,
+            NetworkFilter::into_owned,
+        );
     }
 }
 
@@ -270,6 +269,8 @@ impl<'a, 'f> NetworkRulesBuilder<'a, 'f> {
         Self {
             lists,
             bad_filter_ids: HashSet::with_capacity(1024),
+            bad_filter_source_domains: HashMap::new(),
+            scoped_rules: Vec::new(),
         }
     }
 
@@ -279,20 +280,53 @@ impl<'a, 'f> NetworkRulesBuilder<'a, 'f> {
         debug_data: NetworkFilterDebugData,
         builder: &mut EngineFlatBuilder<'a>,
     ) {
-        if filter.is_badfilter() {
-            // Note: `get_id()` doesn't include BAD_FILTER bit.
-            self.bad_filter_ids.insert(filter.get_id());
-            return;
-        }
+        self.add_retaining(filter, debug_data, builder, std::convert::identity);
+    }
 
+    fn add_retaining<'line>(
+        &mut self,
+        filter: NetworkFilter<'line>,
+        debug_data: NetworkFilterDebugData,
+        builder: &mut EngineFlatBuilder<'a>,
+        retain: fn(NetworkFilter<'line>) -> NetworkFilter<'f>,
+    ) {
+        if filter.is_badfilter() {
+            // The identity excludes the cancellation bit.
+            self.bad_filter_ids.insert(filter.get_id());
+            let unscoped_id = filter.id_with_source_domains(None);
+            if let Some(domains) = filter.opt_domains {
+                self.bad_filter_source_domains
+                    .entry(unscoped_id)
+                    .or_default()
+                    .extend(domains);
+            }
+        } else if filter.opt_domains.is_some() {
+            self.scoped_rules.push((retain(filter), debug_data));
+        } else {
+            self.add_active_filter(filter, debug_data, builder, retain);
+        }
+    }
+
+    fn add_active_filter<'line>(
+        &mut self,
+        filter: NetworkFilter<'line>,
+        debug_data: NetworkFilterDebugData,
+        builder: &mut EngineFlatBuilder<'a>,
+        retain: fn(NetworkFilter<'line>) -> NetworkFilter<'f>,
+    ) {
         // Redirects are independent of blocking behavior.
         if filter.is_redirect() {
+            let directive_only = filter.is_exception() || !filter.also_block_redirect();
             self.add_filter_internal(
                 filter.clone(),
                 debug_data.clone(),
                 NetworkFilterListId::Redirects,
                 builder,
+                retain,
             );
+            if directive_only {
+                return;
+            }
         }
         type FilterId = NetworkFilterListId;
 
@@ -309,23 +343,22 @@ impl<'a, 'f> NetworkRulesBuilder<'a, 'f> {
         } else if filter.tag.is_some() && !filter.is_redirect() {
             // `tag` + `redirect` is unsupported for now.
             FilterId::TaggedFiltersAll
-        } else if (filter.is_redirect() && filter.also_block_redirect()) || !filter.is_redirect() {
-            FilterId::Filters
         } else {
-            return;
+            FilterId::Filters
         };
 
-        self.add_filter_internal(filter, debug_data, list_id, builder);
+        self.add_filter_internal(filter, debug_data, list_id, builder, retain);
     }
 
-    fn add_filter_internal(
+    fn add_filter_internal<'line>(
         &mut self,
-        network_filter: NetworkFilter<'f>,
+        network_filter: NetworkFilter<'line>,
         debug_data: NetworkFilterDebugData,
         list_id: NetworkFilterListId,
         builder: &mut EngineFlatBuilder<'a>,
+        retain: fn(NetworkFilter<'line>) -> NetworkFilter<'f>,
     ) {
-        self.lists[list_id as usize].add_filter(network_filter, debug_data, builder);
+        self.lists[list_id as usize].add_filter(network_filter, debug_data, builder, retain);
     }
 }
 
@@ -344,7 +377,19 @@ impl<'a, 'f> FlatSerialize<'a, EngineFlatBuilder<'a>> for NetworkRulesBuilder<'a
     type Output =
         WIPOffset<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<fb::NetworkFilterList<'a>>>>;
 
-    fn serialize(value: Self, builder: &mut EngineFlatBuilder<'a>) -> Self::Output {
+    fn serialize(mut value: Self, builder: &mut EngineFlatBuilder<'a>) -> Self::Output {
+        for (mut filter, debug_data) in std::mem::take(&mut value.scoped_rules) {
+            let id = filter.id_with_source_domains(None);
+            if let Some(cancelled) = value.bad_filter_source_domains.get(&id)
+                && let Some(domains) = &mut filter.opt_domains
+            {
+                domains.retain(|domain| !cancelled.contains(domain));
+                if domains.is_empty() {
+                    continue;
+                }
+            }
+            value.add_active_filter(filter, debug_data, builder, std::convert::identity);
+        }
         let mut serialized_lists = vec![];
 
         for mut rule_list in value.lists {
